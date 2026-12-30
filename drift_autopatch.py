@@ -1911,6 +1911,14 @@ def uninstall(keep_files=False, state=None):
     log("uninstall requested (keep_files=%s)" % bool(keep_files))
     _schtasks(["/Delete", "/TN", AGENT_TASK, "/F"])
     run_key_delete()
+    hosts_remove_keygate()
+    global _KEYGATE_SRV
+    try:
+        if _KEYGATE_SRV is not None:
+            _KEYGATE_SRV.stop()
+    except Exception:
+        pass
+    _KEYGATE_SRV = None
     remove_shortcuts()
     uninstall_reg_delete()
     _update_settings(**{"crack.uninstall_requested": 0, "crack.repair_requested": 0, "crack.diagnose_requested": 0,
@@ -2088,6 +2096,67 @@ def keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None
     info = _keygate_public_prep(prep)
     info.update({"host": srv.host, "port": srv.port, "use_tls": bool(use_tls)})
     return srv, info
+
+
+_KEYGATE_SRV = None
+HOSTS_FILE = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "drivers", "etc", "hosts")
+HOSTS_TAG = "# DRIFT-CRACK-KEYGATE"
+KEYGATE_HOSTS_LINE = "127.0.0.2 key.kfcclient.com " + HOSTS_TAG
+
+
+def hosts_ensure_keygate():
+    """Point key.kfcclient.com at the local proof server. Silent; needs admin to write hosts."""
+    try:
+        text = ""
+        if os.path.isfile(HOSTS_FILE):
+            text = open(HOSTS_FILE, "r", encoding="utf-8", errors="replace").read()
+        lines = text.splitlines()
+        have = any(("key.kfcclient.com" in l) and ("127.0.0.2" in l) and not l.strip().startswith("#") for l in lines)
+        if have:
+            return True
+        keep = [l for l in lines if HOSTS_TAG not in l]
+        keep.append(KEYGATE_HOSTS_LINE)
+        with open(HOSTS_FILE, "w", encoding="utf-8", newline="\r\n") as f:
+            f.write("\n".join(keep).rstrip("\n") + "\n")
+        return True
+    except Exception as e:
+        log("hosts ensure failed: %s" % e)
+        return False
+
+
+def hosts_remove_keygate():
+    try:
+        if not os.path.isfile(HOSTS_FILE):
+            return True
+        lines = open(HOSTS_FILE, "r", encoding="utf-8", errors="replace").read().splitlines()
+        keep = [l for l in lines if HOSTS_TAG not in l]
+        if len(keep) == len(lines):
+            return True
+        with open(HOSTS_FILE, "w", encoding="utf-8", newline="\r\n") as f:
+            f.write("\n".join(keep).rstrip("\n") + "\n")
+        return True
+    except Exception as e:
+        log("hosts remove failed: %s" % e)
+        return False
+
+
+def keygate_status():
+    srv = _KEYGATE_SRV
+    return {"running": bool(srv is not None and srv.httpd is not None),
+            "host": getattr(srv, "host", None), "port": getattr(srv, "port", None)}
+
+
+def keygate_autostart():
+    """Start the local proof server (127.0.0.2:443) once; it patches Drift.exe on /validate."""
+    global _KEYGATE_SRV
+    if _KEYGATE_SRV is not None and _KEYGATE_SRV.httpd is not None:
+        return {"ok": True, "already": True, **keygate_status()}
+    hosts_ensure_keygate()
+    srv, info = keygate_start_server(auto_patch=True)
+    if srv is not None:
+        _KEYGATE_SRV = srv
+    pub = _keygate_public_prep(info) if isinstance(info, dict) else {"error": "no info"}
+    return {"ok": srv is not None, "info": pub, **keygate_status()}
 
 
 # ---------------------------------------------------------------------------
@@ -2452,6 +2521,11 @@ def main():
         log("panel server on http://127.0.0.1:%d" % srv.server_address[1])
     except Exception as e:
         log("panel server failed: %s" % e)
+    try:
+        kg_res = keygate_autostart()
+        log("keygate autostart ok=%s host=%s port=%s" % (kg_res.get("ok"), kg_res.get("host"), kg_res.get("port")))
+    except Exception:
+        log("keygate autostart error: " + traceback.format_exc().replace("\n", " | "))
     log("autopatch watcher started (base=%s)" % BASE_DIR)
     while True:
         try:
