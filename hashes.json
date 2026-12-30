@@ -1,0 +1,18 @@
+{
+  "crack_version": "0.1.0",
+  "drift": {
+    "version": "1.3.68",
+    "release_id": "26a48fb39990cc51de45e4f1dcd994e0",
+    "exe_sha256": "7e16069f9d3d4a23fcf099fb6c41791d1a9b476f166e84fb312c19896d5c46df",
+    "exe_size": 15287296,
+    "zip_sha256": "ef6e37a98498977058b4c29300215aeebfff0bff30352461c446600b7ed9b845",
+    "zip_size": 14608598,
+    "zip_url": "https://gitlab.com/rackjhon81/drift/-/raw/main/archives/Drift.zip?inline=false",
+    "release_json_sha256": "b312dc38c3576b3a92f8e9978a50004771770d12689b51d1108ac8d4d0f2707b",
+    "driftext_sha256": "e00367a165acc3f06683f5b85c5a8d9a63e1fda2ba9b0a97da672939a6b024d8"
+  },
+  "mirror": {
+    "Drift-1.3.68.zip": "ef6e37a98498977058b4c29300215aeebfff0bff30352461c446600b7ed9b845",
+    "driftext.json": "e00367a165acc3f06683f5b85c5a8d9a63e1fda2ba9b0a97da672939a6b024d8"
+  }
+}

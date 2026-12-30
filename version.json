@@ -1,0 +1,30 @@
+{
+  "version": "0.1.0",
+  "files": {
+    "DriftSetup.exe": {
+      "sha256": "479caf972549366e20e162e1842e21032deb114c62cfe01c434787d6695206da",
+      "size": 23187179,
+      "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/DriftSetup.exe"
+    },
+    "DriftAutoPatch.exe": {
+      "sha256": "d87f2fa3bea4cc7a7027e6d90d310634b8f8b1f5f8b0b960d8be4ca5a66ad96f",
+      "size": 10277239,
+      "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/DriftAutoPatch.exe"
+    },
+    "drift_core.py": {
+      "sha256": "fba198dc917025fab8980ec25b35887a4ae9c0b8172bf1259cd36c64ca0df91a",
+      "size": 18476,
+      "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/drift_core.py"
+    },
+    "drift_autopatch.py": {
+      "sha256": "e61d6fb5c6a539d794807b5e4efbdd3b7049ebdb42b6a27dff717166b3ace238",
+      "size": 87129,
+      "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/drift_autopatch.py"
+    },
+    "crack_ui.js": {
+      "sha256": "410fe69e2db3e3daaf3d69150b05362a3c16c5cddcfd09d37d7fd00ff269b609",
+      "size": 21272,
+      "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/crack_ui.js"
+    }
+  }
+}
