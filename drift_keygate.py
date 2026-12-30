@@ -1,0 +1,1062 @@
+#!/usr/bin/env python3
+"""Drift key-gate bypass helpers: proof replies + in-memory key blob patch.
+
+The client verifies server-signed activation tokens with RSA keyA + pin ctxA
+(and lease tokens with keyB + pin ctxB). This module:
+- builds and encodes our RSA-2048 keys into the 4 .rdata blobs (keyA/ctxA/keyB/ctxB)
+- patches the 4 blobs in a running Drift.exe (VirtualProtectEx + WriteProcessMemory)
+- serves dynamic /validate, /redeem, /activate and active-release replies.
+
+No Drift.exe file is modified and no .text / VM bytecode is touched.
+See DRIFT_KEY_PLAN.md and PROOF_VERIFY.md for the addresses and wire format.
+"""
+import base64
+import hashlib
+import hmac
+import json
+import os
+import secrets
+import ssl
+import subprocess
+import threading
+import time
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    import ctypes
+    import ctypes.wintypes as wt
+except Exception:
+    ctypes = None
+    wt = None
+
+ASSET_MAC = "33032dc2bcd975069e84f94154c2ac330ad24eebf62cbe5b80c3cf4f8c22134e"
+KEY_HOST = "key.kfcclient.com"
+KEY_ID = "local-drift-key"
+EXPIRES_AT = "2099-01-01T00:00:00Z"
+TOKEN_TTL = 3600
+DEFAULT_HOST = "127.0.0.2"
+DEFAULT_PORT = 443
+ACTIVE_RELEASE_URL = "https://key.kfcclient.com/api/v1/auth/active-release"
+MANIFEST_PATH = "/api/v1/auth/active-release"
+VALIDATE_PATH = "/api/v1/keys/validate"
+REDEEM_PATH = "/api/v1/keys/redeem"
+ACTIVATE_PATH = "/api/v1/keys/activate"
+
+REQUIRED_FIELDS = ("hwid", "nonce", "release_id", "release_channel", "text_sha256", "file_sha256")
+REQUEST_FIELDS = (
+    "client_type", "key", "hwid", "nonce", "release_id", "release_channel",
+    "release_version", "file_sha256", "text_sha256", "timestamp", "pc_username", "signature",
+)
+
+DIGESTINFO_SHA256 = bytes.fromhex("3031300d060960864801650304020105000420")
+
+KEY_SPECS = {
+    "keyA": {"va": 0x140A34E70, "rva": 0xA34E70, "file_off": 0xA33C70, "size": 294, "init": 0x4D, "addc": 0x5D, "subc": 0x41},
+    "ctxA": {"va": 0x140A34FA0, "rva": 0xA34FA0, "file_off": 0xA33DA0, "size": 64, "init": 0xD7, "addc": 7, "subc": 0x1B},
+    "keyB": {"va": 0x140A34FE0, "rva": 0xA34FE0, "file_off": 0xA33DE0, "size": 294, "init": 2, "addc": -0x5E, "subc": 0x65},
+    "ctxB": {"va": 0x140A35110, "rva": 0xA35110, "file_off": 0xA33F10, "size": 64, "init": 0x78, "addc": -8, "subc": 0x3F},
+}
+BLOB_ORDER = ("keyA", "ctxA", "keyB", "ctxB")
+
+PAGE_READWRITE = 0x04
+PROCESS_ACCESS = 0x0438
+
+
+def _crypto():
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    return hashes, serialization, padding, rsa
+
+
+def _write_bytes(path, data):
+    folder = os.path.dirname(os.path.abspath(path))
+    if folder:
+        os.makedirs(folder, exist_ok=True)
+    tmp = path + ".new"
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, path)
+
+
+def _json_bytes(obj):
+    return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+
+def _json_safe(value):
+    try:
+        text = json.dumps(value)
+    except Exception:
+        return False
+    return len(text) <= 2000
+
+
+def _header(headers, name):
+    if headers is None:
+        return ""
+    try:
+        value = headers.get(name)
+        if value is not None:
+            return value
+    except Exception:
+        pass
+    low = name.lower()
+    try:
+        for key in headers.keys():
+            if str(key).lower() == low:
+                return headers.get(key) or ""
+    except Exception:
+        pass
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Blob encode/decode (verified round-trip against Drift.exe 1.3.68)
+# ---------------------------------------------------------------------------
+def encode_blob(out, init, addc, subc):
+    src = bytearray(len(out))
+    prev = init
+    for i, b in enumerate(out):
+        src[i] = ((b ^ ((prev + 0x3B * i + addc) & 0xFF)) + 7 * i + subc) & 0xFF
+        prev = b
+    return bytes(src)
+
+
+def decode_blob(src, init, addc, subc):
+    out = bytearray(len(src))
+    prev = init
+    for i, s in enumerate(src):
+        b = ((s - 7 * i - subc) & 0xFF) ^ ((prev + 0x3B * i + addc) & 0xFF)
+        out[i] = b
+        prev = b
+    return bytes(out)
+
+
+def encode_key_blob(name, plain):
+    sp = KEY_SPECS[name]
+    if len(plain) != sp["size"]:
+        raise ValueError("%s must be %d bytes" % (name, sp["size"]))
+    return encode_blob(plain, sp["init"], sp["addc"], sp["subc"])
+
+
+def decode_key_blob(name, src):
+    sp = KEY_SPECS[name]
+    if len(src) != sp["size"]:
+        raise ValueError("%s must be %d bytes" % (name, sp["size"]))
+    return decode_blob(src, sp["init"], sp["addc"], sp["subc"])
+
+
+# ---------------------------------------------------------------------------
+# RSA helpers (pure Python verify, cryptography only for keygen/sign/cert)
+# ---------------------------------------------------------------------------
+def parse_spki(der):
+    def tlv(b, off):
+        tag = b[off]
+        off += 1
+        length = b[off]
+        off += 1
+        if length & 0x80:
+            n = length & 0x7F
+            length = int.from_bytes(b[off:off + n], "big")
+            off += n
+        return tag, b[off:off + length], off + length
+
+    tag, outer, _ = tlv(der, 0)
+    if tag != 0x30:
+        raise ValueError("SPKI is not a sequence")
+    tag, _alg, off = tlv(outer, 0)
+    tag, bitstr, off = tlv(outer, off)
+    if tag != 0x03 or not bitstr or bitstr[0] != 0:
+        raise ValueError("SPKI key is not a bit string")
+    tag, keyseq, _ = tlv(bitstr, 1)
+    if tag != 0x30:
+        raise ValueError("SPKI RSA key is not a sequence")
+    tag, nb, off2 = tlv(keyseq, 0)
+    if tag != 0x02:
+        raise ValueError("SPKI modulus is not an integer")
+    n = int.from_bytes(nb, "big")
+    tag, eb, _ = tlv(keyseq, off2)
+    if tag != 0x02:
+        raise ValueError("SPKI exponent is not an integer")
+    e = int.from_bytes(eb, "big")
+    return n, e
+
+
+def rsa_verify_sha256(der, digest, sig):
+    if len(digest) != 32:
+        return False
+    try:
+        n, e = parse_spki(der)
+    except Exception:
+        return False
+    k = (n.bit_length() + 7) // 8
+    if len(sig) != k or k < 3:
+        return False
+    s = int.from_bytes(sig, "big")
+    if s >= n:
+        return False
+    em = pow(s, e, n).to_bytes(k, "big")
+    t = DIGESTINFO_SHA256 + digest
+    return em == b"\x00\x01" + b"\xff" * (k - 3 - len(t)) + b"\x00" + t
+
+
+def key_pin(der):
+    return hashlib.sha256(der).hexdigest()
+
+
+def b64d(s):
+    if isinstance(s, bytes):
+        s = s.decode("ascii")
+    s = s.strip().replace("-", "+").replace("_", "/")
+    s += "=" * ((4 - len(s) % 4) % 4)
+    return base64.b64decode(s)
+
+
+def b64d_strict(s):
+    if isinstance(s, str):
+        s = s.encode("ascii")
+    return base64.b64decode(s, validate=True)
+
+
+def split_token(token):
+    if not isinstance(token, str) or "." not in token:
+        return None, None
+    payload_b64, sig_b64 = token.split(".", 1)
+    if not payload_b64 or not sig_b64 or "." in sig_b64:
+        return None, None
+    return payload_b64, sig_b64
+
+
+def decode_token(token):
+    payload_b64, sig_b64 = split_token(token)
+    if payload_b64 is None:
+        return None, None
+    try:
+        return b64d_strict(payload_b64), b64d_strict(sig_b64)
+    except Exception:
+        return None, None
+
+
+def sign_token(payload, priv):
+    hashes, _serialization, padding, _rsa = _crypto()
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    sig = priv.sign(raw, padding.PKCS1v15(), hashes.SHA256())
+    return base64.b64encode(raw).decode("ascii") + "." + base64.b64encode(sig).decode("ascii")
+
+
+def verify_token(token, der, pin=None):
+    raw, sig = decode_token(token)
+    if raw is None:
+        return False, None
+    if pin is not None:
+        if isinstance(pin, bytes):
+            pin = pin.decode("ascii", "replace")
+        if key_pin(der) != str(pin).lower():
+            return False, None
+    if not rsa_verify_sha256(der, hashlib.sha256(raw).digest(), sig):
+        return False, None
+    return True, raw
+
+
+def _token_payload(token):
+    raw, _sig = decode_token(token)
+    if raw is None:
+        return {}
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# Key files + 4 patch blobs
+# ---------------------------------------------------------------------------
+def key_info_from_pem(pem_bytes):
+    _hashes, serialization, _padding, _rsa = _crypto()
+    priv = serialization.load_pem_private_key(pem_bytes, password=None)
+    der = priv.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    if len(der) != 294:
+        raise ValueError("unexpected SPKI length %d" % len(der))
+    n, e = parse_spki(der)
+    if n.bit_length() != 2048 or e != 65537:
+        raise ValueError("key is not RSA-2048 e=65537")
+    return {"priv": priv, "pem": pem_bytes, "der": der, "pin": key_pin(der)}
+
+
+def make_keypair():
+    _hashes, serialization, _padding, rsa = _crypto()
+    priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    der = priv.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    if len(der) != 294:
+        raise ValueError("unexpected SPKI length %d" % len(der))
+    n, e = parse_spki(der)
+    if n.bit_length() != 2048 or e != 65537:
+        raise ValueError("key is not RSA-2048 e=65537")
+    pem = priv.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()
+    )
+    return {"priv": priv, "pem": pem, "der": der, "pin": key_pin(der)}
+
+
+def _key_file_paths(key_dir, name):
+    return (
+        os.path.join(key_dir, name + ".pem"),
+        os.path.join(key_dir, name + ".der"),
+        os.path.join(key_dir, name + "_pin.txt"),
+    )
+
+
+def ensure_keys(key_dir):
+    key_dir = os.path.abspath(key_dir)
+    os.makedirs(key_dir, exist_ok=True)
+    out = {"dir": key_dir}
+    for name in ("keyA", "keyB"):
+        pem_path, der_path, pin_path = _key_file_paths(key_dir, name)
+        info = None
+        if os.path.isfile(pem_path):
+            try:
+                with open(pem_path, "rb") as f:
+                    info = key_info_from_pem(f.read())
+            except Exception:
+                info = None
+        if info is None:
+            info = make_keypair()
+            _write_bytes(pem_path, info["pem"])
+        try:
+            with open(der_path, "rb") as f:
+                der_ok = f.read() == info["der"]
+        except Exception:
+            der_ok = False
+        if not der_ok:
+            _write_bytes(der_path, info["der"])
+        try:
+            with open(pin_path, "r", encoding="ascii", errors="replace") as f:
+                pin_ok = f.read().strip() == info["pin"]
+        except Exception:
+            pin_ok = False
+        if not pin_ok:
+            _write_bytes(pin_path, (info["pin"] + "\n").encode("ascii"))
+        out["priv" + name[-1]] = info["priv"]
+        out["der" + name[-1]] = info["der"]
+        out["pin" + name[-1]] = info["pin"]
+    return out
+
+
+def load_keys(key_dir):
+    key_dir = os.path.abspath(key_dir)
+    out = {"dir": key_dir}
+    for name in ("keyA", "keyB"):
+        pem_path = os.path.join(key_dir, name + ".pem")
+        with open(pem_path, "rb") as f:
+            info = key_info_from_pem(f.read())
+        out["priv" + name[-1]] = info["priv"]
+        out["der" + name[-1]] = info["der"]
+        out["pin" + name[-1]] = info["pin"]
+    return out
+
+
+def _pin_bytes(pin):
+    if isinstance(pin, bytes):
+        return pin
+    return str(pin).encode("ascii")
+
+
+def make_blobs(derA, pinA, derB, pinB):
+    plains = {
+        "keyA": bytes(derA),
+        "ctxA": _pin_bytes(pinA),
+        "keyB": bytes(derB),
+        "ctxB": _pin_bytes(pinB),
+    }
+    for name in ("keyA", "keyB"):
+        der = plains[name]
+        n, e = parse_spki(der)
+        if n.bit_length() != 2048 or e != 65537:
+            raise ValueError("%s is not RSA-2048 e=65537" % name)
+        want_pin = hashlib.sha256(der).hexdigest().encode("ascii")
+        got_pin = plains["ctx" + name[-1]]
+        if got_pin != want_pin:
+            raise ValueError("%s pin does not match the key" % name)
+    blobs = []
+    for name in BLOB_ORDER:
+        sp = KEY_SPECS[name]
+        plain = plains[name]
+        if len(plain) != sp["size"]:
+            raise ValueError("%s must be %d bytes" % (name, sp["size"]))
+        enc = encode_blob(plain, sp["init"], sp["addc"], sp["subc"])
+        if decode_blob(enc, sp["init"], sp["addc"], sp["subc"]) != plain:
+            raise ValueError("%s encode round-trip failed" % name)
+        blobs.append({
+            "name": name,
+            "va": sp["va"],
+            "rva": sp["rva"],
+            "file_off": sp["file_off"],
+            "size": sp["size"],
+            "init": sp["init"],
+            "addc": sp["addc"],
+            "subc": sp["subc"],
+            "encoded": enc,
+            "plain": plain,
+            "encoded_hex": enc.hex(),
+            "plain_hex": plain.hex(),
+            "plain_sha256": hashlib.sha256(plain).hexdigest(),
+        })
+    return blobs
+
+
+def _blob_bytes(blob):
+    enc = blob.get("encoded")
+    if enc is None:
+        enc = bytes.fromhex(blob.get("encoded_hex") or "")
+    elif isinstance(enc, str):
+        enc = bytes.fromhex(enc)
+    plain = blob.get("plain")
+    if plain is None:
+        plain = bytes.fromhex(blob.get("plain_hex") or "")
+    elif isinstance(plain, str):
+        plain = bytes.fromhex(plain)
+    return bytes(enc), bytes(plain)
+
+
+def blobs_to_json(blobs):
+    items = []
+    for blob in blobs:
+        enc, plain = _blob_bytes(blob)
+        item = {k: v for k, v in blob.items() if k not in ("encoded", "plain", "encoded_hex", "plain_hex")}
+        item["encoded_hex"] = enc.hex()
+        item["plain_hex"] = plain.hex()
+        items.append(item)
+    return {"version": 1, "asset_mac": ASSET_MAC, "key_id": KEY_ID, "blobs": items}
+
+
+def blobs_from_json(data):
+    items = data.get("blobs") if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        raise ValueError("blob file has no blobs list")
+    out = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("bad blob entry")
+        blob = dict(item)
+        if not blob.get("encoded_hex") or not blob.get("plain_hex"):
+            raise ValueError("blob %s is missing hex data" % blob.get("name"))
+        blob["encoded"] = bytes.fromhex(blob["encoded_hex"])
+        blob["plain"] = bytes.fromhex(blob["plain_hex"])
+        out.append(blob)
+    return out
+
+
+def save_blobs(path, blobs):
+    data = blobs_to_json(blobs)
+    _write_bytes(path, json.dumps(data, indent=1).encode("utf-8"))
+    return data
+
+
+def load_blobs(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return blobs_from_json(json.load(f))
+
+
+# ---------------------------------------------------------------------------
+# Release manifest
+# ---------------------------------------------------------------------------
+def manifest_payload(manifest):
+    sig_field = manifest.get("release_signature") if isinstance(manifest, dict) else None
+    if not isinstance(sig_field, str) or "." not in sig_field:
+        raise ValueError("manifest has no release_signature")
+    payload_b64, sig_b64 = sig_field.split(".", 1)
+    if not payload_b64 or not sig_b64:
+        raise ValueError("manifest release_signature is incomplete")
+    return b64d(payload_b64)
+
+
+def resign_manifest(manifest_bytes, priv):
+    hashes, _serialization, padding, _rsa = _crypto()
+    manifest = json.loads(bytes(manifest_bytes).decode("utf-8-sig"))
+    payload = manifest_payload(manifest)
+    sig = priv.sign(payload, padding.PKCS1v15(), hashes.SHA256())
+    manifest["release_signature"] = (
+        base64.b64encode(payload).decode("ascii") + "." + base64.b64encode(sig).decode("ascii")
+    )
+    return json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+
+
+def prepare_manifest(manifest_bytes, priv=None, resign=False):
+    if not resign:
+        return bytes(manifest_bytes)
+    if priv is None:
+        raise ValueError("priv is required to re-sign the manifest")
+    return resign_manifest(manifest_bytes, priv)
+
+
+def verify_manifest_signature(manifest_bytes, der):
+    manifest = json.loads(bytes(manifest_bytes).decode("utf-8-sig"))
+    payload = manifest_payload(manifest)
+    sig_b64 = manifest["release_signature"].split(".", 1)[1]
+    sig = b64d(sig_b64)
+    ok = rsa_verify_sha256(der, hashlib.sha256(payload).digest(), sig)
+    return ok, payload
+
+
+def load_manifest(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def save_manifest(path, data):
+    _write_bytes(path, bytes(data))
+    return path
+
+
+def fetch_manifest(url=ACTIVE_RELEASE_URL, timeout=15):
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "DriftClient/1.0", "Accept": "application/json"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+
+# ---------------------------------------------------------------------------
+# Dynamic proof replies
+# ---------------------------------------------------------------------------
+def missing_fields(req):
+    if not isinstance(req, dict):
+        return list(REQUIRED_FIELDS)
+    return [name for name in REQUIRED_FIELDS if name not in req]
+
+
+def asset_mac_for(session_token):
+    key = hashlib.sha256(session_token.encode("ascii")).digest()
+    return hmac.new(key, ASSET_MAC.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def activation_payload(req, session_token, now, key_id=KEY_ID, expires_at=EXPIRES_AT, ttl=TOKEN_TTL):
+    return {
+        "kind": "activation_proof",
+        "hwid": req["hwid"],
+        "request_nonce": req["nonce"],
+        "key_id": key_id,
+        "release_id": req["release_id"],
+        "release_channel": req["release_channel"],
+        "text_sha256": req["text_sha256"],
+        "file_sha256": req["file_sha256"],
+        "asset_sha256": ASSET_MAC,
+        "session_token_sha256": hashlib.sha256(session_token.encode("ascii")).hexdigest(),
+        "license_expires_at": expires_at,
+        "exp": int(now) + int(ttl),
+        "iat": int(now),
+    }
+
+
+def validate_reply(req, priv, key_id=KEY_ID, expires_at=EXPIRES_AT, ttl=TOKEN_TTL, now=None, session_token=None):
+    now = int(time.time()) if now is None else int(now)
+    session_token = session_token or secrets.token_hex(32)
+    payload = activation_payload(req, session_token, now, key_id=key_id, expires_at=expires_at, ttl=ttl)
+    token = sign_token(payload, priv)
+    return {
+        "valid": True,
+        "error": False,
+        "activation_token": token,
+        "key_id": key_id,
+        "expires_at": expires_at,
+        "session_token": session_token,
+        "asset_mac": asset_mac_for(session_token),
+    }
+
+
+def redeem_reply():
+    return {"success": True, "error": False}
+
+
+def activate_reply():
+    return {"activated": True}
+
+
+# ---------------------------------------------------------------------------
+# Proof service + HTTP(S) server
+# ---------------------------------------------------------------------------
+class KeyGateService:
+    def __init__(self, priv, manifest_bytes, key_id=KEY_ID, expires_at=EXPIRES_AT, ttl=TOKEN_TTL,
+                 validate_hook=None, log_path=None, clock=None, resigned=False):
+        self.priv = priv
+        self.manifest_bytes = bytes(manifest_bytes)
+        self.key_id = key_id
+        self.expires_at = expires_at
+        self.ttl = int(ttl)
+        self.validate_hook = validate_hook
+        self.log_path = log_path
+        self.clock = clock or time.time
+        self.resigned = bool(resigned)
+        self.records = []
+        self.lock = threading.Lock()
+        if log_path:
+            try:
+                os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
+                with open(log_path, "w", encoding="utf-8"):
+                    pass
+            except Exception:
+                pass
+
+    def snapshot(self):
+        with self.lock:
+            return list(self.records)
+
+    def _record(self, rec):
+        with self.lock:
+            self.records.append(rec)
+            if self.log_path:
+                try:
+                    with open(self.log_path, "a", encoding="utf-8") as f:
+                        f.write(json.dumps(rec) + "\n")
+                except Exception:
+                    pass
+
+    def _route(self, method, route, req, headers, parsed, rec):
+        if method == "GET" and route == MANIFEST_PATH:
+            return 200, self.manifest_bytes, {
+                "kind": "manifest", "resigned": self.resigned, "len": len(self.manifest_bytes),
+            }
+        if method == "POST" and route == VALIDATE_PATH:
+            if not isinstance(req, dict):
+                return 400, _json_bytes({"error": "bad json"}), {"error": "bad json"}
+            missing = missing_fields(req)
+            if missing:
+                return 400, _json_bytes({"error": "missing fields", "missing": missing}), {
+                    "error": "missing", "missing": missing,
+                }
+            hook_result = None
+            hook_error = None
+            if self.validate_hook is not None:
+                try:
+                    hook_result = self.validate_hook(req)
+                except Exception as exc:
+                    hook_error = repr(exc)[:200]
+            resp = validate_reply(
+                req, self.priv, key_id=self.key_id, expires_at=self.expires_at,
+                ttl=self.ttl, now=int(self.clock()),
+            )
+            payload = _token_payload(resp["activation_token"])
+            info = {
+                "key_id": resp["key_id"],
+                "expires_at": resp["expires_at"],
+                "session_token": resp["session_token"],
+                "asset_mac": resp["asset_mac"],
+                "token_len": len(resp["activation_token"]),
+                "nonce_echo": req.get("nonce"),
+                "exp": payload.get("exp"),
+                "iat": payload.get("iat"),
+            }
+            if hook_result is not None:
+                info["hook"] = hook_result if _json_safe(hook_result) else str(hook_result)[:200]
+            if hook_error is not None:
+                info["hook_error"] = hook_error
+            return 200, _json_bytes(resp), info
+        if method == "POST" and route == REDEEM_PATH:
+            return 200, _json_bytes(redeem_reply()), {"success": True}
+        if method == "GET" and route == ACTIVATE_PATH:
+            info = {"activated": True}
+            hwid = (urllib.parse.parse_qs(parsed.query).get("hwid") or [""])[0]
+            if hwid:
+                info["hwid_q"] = hwid[:80]
+            proof = _header(headers, "X-Activation-Proof")
+            if proof:
+                info["x_activation_proof_len"] = len(proof)
+            return 200, _json_bytes(activate_reply()), info
+        return 404, _json_bytes({"error": "not found"}), {"error": "not found"}
+
+    def dispatch(self, method, path, body=b"", headers=None):
+        method = (method or "").upper()
+        path = path or ""
+        parsed = urllib.parse.urlparse(path)
+        route = parsed.path
+        body = body or b""
+        req = None
+        if body:
+            try:
+                req = json.loads(body.decode("utf-8"))
+            except Exception:
+                req = None
+        rec = {
+            "t": time.strftime("%H:%M:%S"),
+            "epoch": round(time.time(), 3),
+            "method": method,
+            "path": path,
+            "ua": _header(headers, "User-Agent"),
+            "host": _header(headers, "Host"),
+            "body_len": len(body),
+        }
+        if isinstance(req, dict):
+            rec["req"] = {k: req.get(k) for k in REQUEST_FIELDS if k in req}
+        status, data, info = self._route(method, route, req, headers, parsed, rec)
+        rec["status"] = status
+        rec.update(info)
+        self._record(rec)
+        return status, data, info
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        pass
+
+
+class ProofServer:
+    def __init__(self, service=None, host=DEFAULT_HOST, port=DEFAULT_PORT, priv=None, manifest_bytes=None,
+                 cert=None, cert_key=None, log_path=None, validate_hook=None, key_id=KEY_ID,
+                 expires_at=EXPIRES_AT, ttl=TOKEN_TTL, clock=None, resign=False):
+        if service is None:
+            if priv is None:
+                raise ValueError("ProofServer needs service or priv")
+            if manifest_bytes is None:
+                raise ValueError("ProofServer needs manifest_bytes")
+            served = prepare_manifest(manifest_bytes, priv, resign=resign)
+            service = KeyGateService(
+                priv, served, key_id=key_id, expires_at=expires_at, ttl=ttl,
+                validate_hook=validate_hook, log_path=log_path, clock=clock, resigned=resign,
+            )
+        if cert and not cert_key:
+            raise ValueError("cert_key is required with cert")
+        if cert_key and not cert:
+            raise ValueError("cert is required with cert_key")
+        self.service = service
+        self.host = host
+        self.port = int(port)
+        self.cert = cert
+        self.cert_key = cert_key
+        self.httpd = None
+        self.thread = None
+
+    def snapshot(self):
+        return self.service.snapshot()
+
+    def start(self):
+        if self.httpd is not None:
+            return self
+        proof = self.service
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+            server_version = "DriftKeyGate/1.0"
+
+            def log_message(self, fmt, *args):
+                return
+
+            def _handle(self):
+                try:
+                    length = int(self.headers.get("Content-Length") or 0)
+                except Exception:
+                    length = 0
+                if length < 0 or length > 4 * 1024 * 1024:
+                    data = b'{"error":"body too large"}'
+                    self.send_response(413)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(data)
+                    except Exception:
+                        self.close_connection = True
+                    return
+                body = self.rfile.read(length) if length else b""
+                try:
+                    status, data, _info = proof.dispatch(self.command, self.path, body, self.headers)
+                except Exception as exc:
+                    status = 500
+                    data = json.dumps({"error": "server: %r" % exc}).encode("utf-8")
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except Exception:
+                    self.close_connection = True
+
+            do_GET = _handle
+            do_POST = _handle
+            do_PUT = _handle
+            do_DELETE = _handle
+            do_PATCH = _handle
+
+        srv = QuietThreadingHTTPServer((self.host, self.port), Handler)
+        if self.cert and self.cert_key:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(self.cert, self.cert_key)
+            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+        self.httpd = srv
+        self.port = srv.server_address[1]
+        self.thread = threading.Thread(
+            target=srv.serve_forever, kwargs={"poll_interval": 0.1}, name="drift-keygate", daemon=True
+        )
+        self.thread.start()
+        return self
+
+    def stop(self):
+        srv, self.httpd = self.httpd, None
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        thread, self.thread = self.thread, None
+        if thread is not None:
+            try:
+                thread.join(timeout=2.0)
+            except Exception:
+                pass
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *args):
+        self.stop()
+        return False
+
+
+def ensure_self_signed_cert(cert_path, key_path, host=KEY_HOST, days=3650):
+    if os.path.isfile(cert_path) and os.path.isfile(key_path):
+        return cert_path, key_path
+    import datetime as dt
+    import ipaddress
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from cryptography.x509.oid import NameOID
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, host)])
+    now = dt.datetime.now(dt.timezone.utc)
+    san = [x509.DNSName(host)] + [
+        x509.IPAddress(ipaddress.ip_address(ip)) for ip in ("127.0.0.1", "127.0.0.2")
+    ]
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - dt.timedelta(days=1))
+        .not_valid_after(now + dt.timedelta(days=days))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True, content_commitment=False, key_encipherment=True,
+                data_encipherment=False, key_agreement=False, key_cert_sign=False,
+                crl_sign=False, encipher_only=False, decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(x509.SubjectAlternativeName(san), critical=False)
+    )
+    cert = builder.sign(key, hashes.SHA256())
+    _write_bytes(cert_path, cert.public_bytes(serialization.Encoding.PEM))
+    _write_bytes(
+        key_path,
+        key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.TraditionalOpenSSL, serialization.NoEncryption()
+        ),
+    )
+    return cert_path, key_path
+
+
+# ---------------------------------------------------------------------------
+# In-memory 4-blob patch (VirtualProtectEx -> WriteProcessMemory -> restore)
+# ---------------------------------------------------------------------------
+if wt is not None:
+    class MODULEINFO(ctypes.Structure):
+        _fields_ = [("lpBaseOfDll", ctypes.c_void_p), ("SizeOfImage", wt.DWORD), ("EntryPoint", ctypes.c_void_p)]
+else:
+    MODULEINFO = None
+
+
+class Win32Memory:
+    """Thin ctypes wrapper around OpenProcess / VirtualProtectEx / WriteProcessMemory."""
+
+    def __init__(self, k32=None):
+        if wt is None or ctypes is None:
+            raise RuntimeError("Win32 memory API is only available on Windows")
+        if k32 is None:
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.restype = wt.HANDLE
+            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+            k32.VirtualProtectEx.restype = wt.BOOL
+            k32.VirtualProtectEx.argtypes = [
+                wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, ctypes.POINTER(wt.DWORD),
+            ]
+            k32.ReadProcessMemory.restype = wt.BOOL
+            k32.ReadProcessMemory.argtypes = [
+                wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+            ]
+            k32.WriteProcessMemory.restype = wt.BOOL
+            k32.WriteProcessMemory.argtypes = [
+                wt.HANDLE, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+            ]
+            k32.FlushInstructionCache.restype = wt.BOOL
+            k32.FlushInstructionCache.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t]
+            k32.K32EnumProcessModules.restype = wt.BOOL
+            k32.K32EnumProcessModules.argtypes = [
+                wt.HANDLE, ctypes.POINTER(wt.HMODULE), wt.DWORD, ctypes.POINTER(wt.DWORD),
+            ]
+            k32.K32GetModuleInformation.restype = wt.BOOL
+            k32.K32GetModuleInformation.argtypes = [
+                wt.HANDLE, wt.HMODULE, ctypes.c_void_p, wt.DWORD,
+            ]
+            k32.CloseHandle.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.GetLastError.restype = wt.DWORD
+        self.k32 = k32
+
+    def last_error(self):
+        try:
+            return int(self.k32.GetLastError())
+        except Exception:
+            return 0
+
+    def open_process(self, pid, access=PROCESS_ACCESS):
+        try:
+            handle = self.k32.OpenProcess(access, False, int(pid))
+        except Exception:
+            return None
+        return handle or None
+
+    def close(self, handle):
+        try:
+            if handle:
+                self.k32.CloseHandle(handle)
+        except Exception:
+            pass
+
+    def base(self, handle):
+        mods = (wt.HMODULE * 512)()
+        needed = wt.DWORD(0)
+        if not self.k32.K32EnumProcessModules(handle, mods, ctypes.sizeof(mods), ctypes.byref(needed)):
+            return None
+        info = MODULEINFO()
+        if not self.k32.K32GetModuleInformation(handle, mods[0], ctypes.byref(info), ctypes.sizeof(info)):
+            return None
+        base = int(info.lpBaseOfDll or 0)
+        return base or None
+
+    def read(self, handle, addr, size):
+        buf = ctypes.create_string_buffer(int(size))
+        got = ctypes.c_size_t(0)
+        ok = self.k32.ReadProcessMemory(
+            handle, ctypes.c_void_p(int(addr)), buf, int(size), ctypes.byref(got)
+        )
+        if not ok:
+            return None
+        return buf.raw[:got.value]
+
+    def write(self, handle, addr, data):
+        data = bytes(data)
+        addr_p = ctypes.c_void_p(int(addr))
+        old = wt.DWORD(0)
+        if not self.k32.VirtualProtectEx(handle, addr_p, len(data), PAGE_READWRITE, ctypes.byref(old)):
+            return False, "VirtualProtectEx err %d" % self.last_error()
+        got = ctypes.c_size_t(0)
+        ok = self.k32.WriteProcessMemory(handle, addr_p, data, len(data), ctypes.byref(got))
+        err = self.last_error()
+        self.k32.VirtualProtectEx(handle, addr_p, len(data), old.value, ctypes.byref(old))
+        self.k32.FlushInstructionCache(handle, addr_p, len(data))
+        if not ok or got.value != len(data):
+            return False, "WriteProcessMemory ok=%s wrote=%d err=%d" % (ok, got.value, err)
+        return True, "ok"
+
+
+def patch_process(pid, blobs, api=None, base=None):
+    """Patch the 4 key blobs into pid. Returns a result dict; never raises on IO errors."""
+    api = api or Win32Memory()
+    pid = int(pid)
+    handle = api.open_process(pid)
+    if not handle:
+        return {
+            "ok": False, "pid": pid, "base": base,
+            "detail": "OpenProcess err %d" % api.last_error(), "blobs": [],
+        }
+    try:
+        if base is None:
+            base = api.base(handle)
+        if not base:
+            return {
+                "ok": False, "pid": pid, "base": None,
+                "detail": "module base not found (err %d)" % api.last_error(), "blobs": [],
+            }
+        base = int(base)
+        results = []
+        ok_all = True
+        for blob in blobs:
+            if "rva" not in blob:
+                raise ValueError("blob %s has no rva" % blob.get("name"))
+            name = blob.get("name") or "?"
+            enc, plain = _blob_bytes(blob)
+            addr = base + int(blob["rva"])
+            before = api.read(handle, addr, len(enc))
+            ok, msg = api.write(handle, addr, enc)
+            after = api.read(handle, addr, len(enc))
+            dec = None
+            if after is not None:
+                sp = KEY_SPECS.get(name)
+                if sp is not None:
+                    dec = decode_blob(after, sp["init"], sp["addc"], sp["subc"])
+                elif blob.get("init") is not None:
+                    dec = decode_blob(after, blob["init"], blob["addc"], blob["subc"])
+            match = bool(dec is not None and dec == plain)
+            changed = bool(before is not None and after is not None and before != after)
+            results.append({
+                "name": name,
+                "va": addr,
+                "write": msg,
+                "changed": changed,
+                "decode_match": match,
+                "sha256": hashlib.sha256(plain).hexdigest() if plain else "",
+            })
+            if not ok or not match:
+                ok_all = False
+        return {
+            "ok": ok_all,
+            "pid": pid,
+            "base": base,
+            "detail": ("all %d blobs patched" % len(blobs)) if ok_all else "patch failed",
+            "blobs": results,
+        }
+    finally:
+        api.close(handle)
+
+
+def find_process_pids(name="Drift.exe", run=None):
+    """Return running PIDs for name using tasklist (no window)."""
+    if run is None:
+        def run(cmd):
+            return subprocess.run(
+                cmd, capture_output=True, text=True, creationflags=0x08000000, timeout=30
+            )
+    try:
+        res = run(["tasklist", "/FI", "IMAGENAME eq " + name, "/FO", "CSV", "/NH"])
+        out = getattr(res, "stdout", "") or ""
+    except Exception:
+        return []
+    pids = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line.startswith('"'):
+            continue
+        parts = [p.strip('"') for p in line.split('","')]
+        if len(parts) >= 2 and parts[0].lower() == name.lower() and parts[1].isdigit():
+            pids.append(int(parts[1]))
+    return pids

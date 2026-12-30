@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """Drift Crack sandbox tests. Runs offline in temp folders and prints DRIFT REPO OK."""
+import base64
 import contextlib
+import ctypes
 import hashlib
+import hmac
 import io
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -24,6 +28,7 @@ if INSTALLER_DIR not in sys.path:
 
 import drift_core as dc  # noqa: E402
 import drift_autopatch as ap  # noqa: E402
+import drift_keygate as kg  # noqa: E402
 import DriftSetup as setup  # noqa: E402
 
 REAL_CORE = ap._core
@@ -171,6 +176,7 @@ class Sandbox:
     def reset(self):
         ap.set_base_dir(self.base)
         ap.CORE_CACHE.update({"path": None, "mtime": None, "mod": None})
+        ap.KEYGATE_CACHE.update({"path": None, "mtime": None, "mod": None})
         ap._JS_CACHE.update({"path": None, "mtime": None, "text": None})
         ap._AGENT_CACHE.update({"procs": 0.0, "proc_names": set(), "task": 0.0, "task_info": None, "exe": None, "exe_key": None})
         ap._core = lambda: dc
@@ -806,6 +812,18 @@ def test_agent_cases():
             mem = dc.read_json(ap.AGENT_MEMORY_FILE)
             assert mem["cases"]["watcher_task_missing"]["fixes"]["task_fix"]["ctx"]["missing"]["ok"] == 1, mem
 
+            # a task with no repetition (ONLOGON only) is broken too and re-registered
+            mem = ap._agent_mem_load()
+            mem["cases"]["watcher_task_missing"]["cooldown_until"] = 0
+            ap._agent_mem_save(mem)
+            task["info"] = {"exists": True, "enabled": True, "exe": "", "action": "", "repeat_missing": True}
+            state = ap.agent_tick(state, force=True)
+            rep = dc.read_json(ap.AGENT_FILE)
+            assert rep["status"] == "fixed" and rep["case"] == "watcher_task_missing", rep
+            assert task["reg_calls"] == 2, task
+            mem = dc.read_json(ap.AGENT_MEMORY_FILE)
+            assert mem["cases"]["watcher_task_missing"]["fixes"]["task_fix"]["ctx"]["no_repeat"]["ok"] == 1, mem
+
             mei = os.path.join(sb.temp, "_MEI99999")
             os.makedirs(mei, exist_ok=True)
             with open(os.path.join(mei, "x.txt"), "w") as f:
@@ -1024,7 +1042,7 @@ def test_panel_api():
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
                 assert code == 200, code
                 st = json.loads(body)
-                assert st["version"] == "0.1.0", st
+                assert st["version"] == "0.1.1", st
                 assert st["drift"]["installed"] is True and st["drift"]["version"] == "1.3.68", st["drift"]
                 assert st["release"]["version"] == "1.3.68" and st["release"]["source"] == "api", st["release"]
                 assert st["watcher"]["running"] is True and st["watcher"]["heartbeat_age"] < 30, st["watcher"]
@@ -1065,7 +1083,7 @@ def test_panel_api():
                                           headers={"X-Requested-With": "DriftCrack", "X-Drift-Token": token, "Origin": base_url})
                 assert code == 200, (code, body)
                 res = json.loads(body)
-                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.0", res
+                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.1", res
                 assert ap._settings().get("crack.diagnose_requested") == 1
                 assert ap.handle_requests(None, state) is False
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
@@ -1111,6 +1129,230 @@ def test_panel_api():
                 srv.server_close()
 
 
+def test_mei_in_use():
+    with sandbox() as sb:
+        normal = os.path.join(sb.temp, "_MEI11111")
+        os.makedirs(normal, exist_ok=True)
+        with open(os.path.join(normal, "x.txt"), "w") as f:
+            f.write("x")
+        assert ap._mei_in_use(normal) is False
+        assert not os.path.exists(normal + ".locktest") and os.path.isdir(normal)
+
+        locked = os.path.join(sb.temp, "_MEI22222")
+        os.makedirs(locked, exist_ok=True)
+        src = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "ucrtbase.dll")
+        if os.path.isfile(src) and hasattr(ctypes, "WinDLL"):
+            dll = os.path.join(locked, "testdll.dll")
+            shutil.copyfile(src, dll)
+            h = ctypes.WinDLL(dll)
+            try:
+                assert ap._mei_in_use(locked) is True
+                assert not os.path.exists(locked + ".locktest")
+                old = time.time() - 7200
+                os.utime(locked, (old, old))
+                assert locked not in ap._agent_mei()
+                res = ap._agent_fix_mei({"mei": [locked, normal]})
+                assert res["ok"] is True and "1 in use (skipped)" in res["detail"], res
+                assert os.path.isdir(locked) and not os.path.isdir(normal), res
+            finally:
+                k32 = ctypes.windll.kernel32
+                k32.FreeLibrary.argtypes = [ctypes.c_void_p]
+                k32.FreeLibrary(ctypes.c_void_p(h._handle))
+            assert ap._mei_in_use(locked) is False
+
+        left = os.path.join(sb.temp, "_MEI33333")
+        os.makedirs(left, exist_ok=True)
+        with Patched(ap.shutil, rmtree=lambda p, ignore_errors=False: None):
+            res = ap._agent_fix_mei({"mei": [left]})
+        assert res["ok"] is False and "still there" in res["detail"], res
+
+
+def test_task_register_and_repeat():
+    with sandbox() as sb:
+        calls = []
+
+        def fake_cmd(exe_path=None):
+            return {"frozen": True, "command": r"C:\x\DriftAutoPatch.exe",
+                    "arguments": '--exe "C:\\x\\Drift.exe"',
+                    "run_value": '"C:\\x\\DriftAutoPatch.exe" --exe "C:\\x\\Drift.exe"',
+                    "start": [r"C:\x\DriftAutoPatch.exe", "--exe", r"C:\x\Drift.exe"]}
+
+        def make_schtasks(results):
+            def fake(args):
+                calls.append(list(args))
+                return results.pop(0) if results else FakeProc(0)
+            return fake
+
+        common = dict(_autopatch_command=fake_cmd, start_watcher_process=lambda exe_path=None, wait=True: True,
+                      run_key_set=lambda v: False)
+
+        # XML succeeds on the first try: no fallback
+        calls.clear()
+        with Patched(ap, _schtasks=make_schtasks([FakeProc(0)]), **common):
+            res = ap.register_task(sb.path("Drift.exe"))
+        assert res["ok"] is True and res["how"] == "task", res
+        assert len(calls) == 1 and "/XML" in calls[0], calls
+
+        # XML fails once (timeout -> None), the retry succeeds
+        calls.clear()
+        with Patched(ap, _schtasks=make_schtasks([None, FakeProc(0)]), **common):
+            res = ap.register_task(sb.path("Drift.exe"))
+        assert res["ok"] is True and res["how"] == "task", res
+        assert len(calls) == 2 and all("/XML" in c for c in calls), calls
+
+        # XML fails twice: fallback keeps the 2-minute repeat, never ONLOGON only
+        calls.clear()
+        with Patched(ap, _schtasks=make_schtasks([FakeProc(1), None, FakeProc(0)]), **common):
+            res = ap.register_task(sb.path("Drift.exe"))
+        assert res["ok"] is True and res["how"] == "task", res
+        assert len(calls) == 3 and "/XML" in calls[0] and "/XML" in calls[1], calls
+        fb = calls[2]
+        assert fb[fb.index("/SC") + 1] == "MINUTE" and fb[fb.index("/MO") + 1] == "2", fb
+        assert "ONLOGON" not in [x.upper() for x in fb], fb
+        fb2 = ap._task_fallback_args({"command": "x.exe", "arguments": "--a"})
+        assert fb2[fb2.index("/SC") + 1] == "MINUTE" and fb2[fb2.index("/MO") + 1] == "2", fb2
+        xml = ap._task_xml(ap.AGENT_TASK, "x.exe", "--a", "PC\\user")
+        assert "<Interval>PT2M</Interval>" in xml and "<LogonTrigger>" in xml, xml
+
+        # both task paths fail: HKCU Run key is the last fallback
+        calls.clear()
+        rk = []
+        with Patched(ap, _schtasks=make_schtasks([None, None, FakeProc(1)]), _autopatch_command=fake_cmd,
+                     start_watcher_process=lambda exe_path=None, wait=True: True,
+                     run_key_set=lambda v: rk.append(v) or True):
+            res = ap.register_task(sb.path("Drift.exe"))
+        assert res["ok"] is True and res["how"] == "run_key" and rk, res
+        assert len(calls) == 3, calls
+
+        # CSV parse: Repeat: Every = N/A (At logon time) is bad; 2-minute repeat is good
+        bad_csv = ('"HostName","TaskName","Status","Scheduled Task State","Task To Run","Schedule Type","Repeat: Every"\n'
+                   '"PC","\\\\DriftAutoPatch","Ready","Enabled","","At logon time","N/A"\n')
+        good_csv = ('"HostName","TaskName","Status","Scheduled Task State","Task To Run","Schedule Type","Repeat: Every"\n'
+                    '"PC","\\\\DriftAutoPatch","Ready","Enabled","","One Time Only, Minute","0 Hour(s), 2 Minute(s)"\n')
+        mode = {"csv": bad_csv}
+
+        def fake_run(args, **kw):
+            return FakeProc(0, stdout=mode["csv"])
+
+        with Patched(ap.subprocess, run=fake_run):
+            bad = ap._agent_task_info(force=True)
+        assert bad["repeat_missing"] is True and bad["schedule_type"] == "At logon time" and bad["repeat_every"] == "N/A", bad
+        assert ap._agent_task_state(bad) == (True, "no_repeat"), ap._agent_task_state(bad)
+
+        mode["csv"] = good_csv
+        with Patched(ap.subprocess, run=fake_run):
+            good = ap._agent_task_info(force=True)
+        assert good["repeat_missing"] is False and "2 Minute" in good["repeat_every"], good
+        assert ap._agent_task_state(good) == (False, "ok"), ap._agent_task_state(good)
+
+        # diagnose Task row marks a task with no repeat as bad
+        state = {"release": {"version": "1.3.68", "source": "api"}}
+        with Patched(ap, _agent_task_info=lambda force=False: bad, run_key_get=lambda: "", uninstall_reg_get=lambda: "",
+                     shortcut_paths=lambda: (sb.path("d.lnk"), sb.path("s.lnk"))):
+            out = ap.diagnose(None, state)
+        task_lines = [x for x in out["lines"] if x["label"] == "Task"]
+        assert task_lines and task_lines[0]["ok"] is False and "repeat" in task_lines[0]["value"].lower(), task_lines
+
+        # installer fallback keeps MINUTE / MO 2 too
+        calls.clear()
+        with open(os.path.join(sb.work, "DriftAutoPatch.exe"), "wb") as f:
+            f.write(b"MZ fake")
+        with Patched(setup, _schtasks=make_schtasks([None, None, FakeProc(0)]), run_key_set=lambda v: False):
+            res = setup.setup_autopatch(sb.base, sb.install, log=lambda m: None, system=True, start=False)
+        assert res["ok"] is True and res["how"] == "task", res
+        assert len(calls) == 3 and "/XML" in calls[0] and "/XML" in calls[1], calls
+        fbi = calls[2]
+        assert fbi[fbi.index("/SC") + 1] == "MINUTE" and fbi[fbi.index("/MO") + 1] == "2", fbi
+
+        src = open(os.path.join(ROOT, "drift_autopatch.py"), encoding="utf-8").read()
+        assert "ONLOGON" not in src, "drift_autopatch.py still has an ONLOGON-only fallback"
+        isrc = open(os.path.join(INSTALLER_DIR, "DriftSetup.py"), encoding="utf-8").read()
+        assert "ONLOGON" not in isrc, "DriftSetup.py still has an ONLOGON-only fallback"
+
+
+def test_task_check_parse_and_transient():
+    with sandbox() as sb:
+        real = ('C:\\Users\\Administrator\\AppData\\Local\\DriftExternal\\AutoPatch\\DriftAutoPatch.exe" '
+                '--exe "C:\\Users\\Administrator\\AppData\\Local\\DriftExternal\\Drift\\Drift.exe""')
+        assert ap._agent_task_exe(real) == r"C:\Users\Administrator\AppData\Local\DriftExternal\AutoPatch\DriftAutoPatch.exe"
+        assert ap._agent_task_exe('"C:\\A B\\x.exe" --flag') == r"C:\A B\x.exe"
+        assert ap._agent_task_exe("C:\\A B\\x.exe --flag") == r"C:\A B\x.exe"
+        assert ap._agent_task_exe("wscript.exe //nologo x.vbs") == "wscript.exe"
+        assert ap._agent_task_exe("") == ""
+
+        csv_text = ('"HostName","TaskName","Next Run Time","Status","Scheduled Task State","Task To Run","Schedule Type","Repeat: Every"\n'
+                    '"DESKTOP-KAGKOOO","\\\\DriftAutoPatch","N/A","Ready","Enabled","' + real.replace('"', '""') + '","At logon time","N/A"\n')
+
+        # timeout twice -> unknown, query retried once
+        calls = {"n": 0}
+
+        def timeout_run(args, **kw):
+            calls["n"] += 1
+            raise subprocess.TimeoutExpired(args, 30)
+
+        ap._AGENT_CACHE.update({"task": 0.0, "task_info": None})
+        with Patched(ap.subprocess, run=timeout_run):
+            info = ap._agent_task_info(force=True)
+        assert info is None and calls["n"] == 2, (info, calls)
+        assert ap._agent_task_state(info) == (False, "unknown"), ap._agent_task_state(info)
+
+        # timeout once, then success -> parsed; Task To Run keeps the real exe path
+        calls["n"] = 0
+
+        def timeout_once(args, **kw):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise subprocess.TimeoutExpired(args, 30)
+            return FakeProc(0, stdout=csv_text)
+
+        with Patched(ap.subprocess, run=timeout_once):
+            info = ap._agent_task_info(force=True)
+        assert calls["n"] == 2 and info["exists"] is True, (calls, info)
+        assert info["exe"] == r"C:\Users\Administrator\AppData\Local\DriftExternal\AutoPatch\DriftAutoPatch.exe", info
+        assert info["repeat_missing"] is True, info
+
+        # real "task not found" from schtasks -> missing
+        def not_found_run(args, **kw):
+            return FakeProc(1, stderr="ERROR: The system cannot find the file specified.\n")
+
+        with Patched(ap.subprocess, run=not_found_run), Patched(ap, run_key_get=lambda: ""):
+            info = ap._agent_task_info(force=True)
+            assert info is not None and info["exists"] is False, info
+            assert ap._agent_task_state(info) == (True, "missing"), ap._agent_task_state(info)
+        with Patched(ap, run_key_get=lambda: r"C:\X\DriftAutoPatch.exe --exe y.exe"):
+            assert ap._agent_task_state(info) == (False, "run_key"), ap._agent_task_state(info)
+
+        # other schtasks error -> unknown, not missing
+        def denied_run(args, **kw):
+            return FakeProc(1, stderr="ERROR: Access is denied.\n")
+
+        with Patched(ap.subprocess, run=denied_run):
+            info = ap._agent_task_info(force=True)
+        assert info is None and ap._agent_task_state(info) == (False, "unknown"), info
+
+        # agent does not fire watcher_task_missing when the query is unknown
+        exe1 = make_exe("t1")
+        z1 = make_zip(sb.path("t1.zip"), exe1)
+        rel1 = fake_release(z1, exe1, version="1.3.68")
+        pinned = {sha(exe1): "1.3.68"}
+        with open(os.path.join(sb.install, "Drift.exe"), "wb") as f:
+            f.write(exe1)
+        state = {"release": rel1, "release_check": time.time()}
+        reg = {"n": 0}
+
+        def fake_register(exe_path=None):
+            reg["n"] += 1
+            return {"ok": True, "how": "task", "started": True}
+
+        with Patched(dc, ACCEPTED_DRIFT_SHAS=pinned), \
+             Patched(ap, _proc_running=lambda n: False, _agent_running=lambda n: False,
+                     _agent_task_info=lambda force=False: None, run_key_get=lambda: "", register_task=fake_register):
+            state = ap.agent_tick(state, force=True)
+        rep = dc.read_json(ap.AGENT_FILE)
+        ids = [c["id"] for c in rep["cases"]]
+        assert "watcher_task_missing" not in ids and reg["n"] == 0, (rep, reg)
+
+
 def test_ui_and_repo_files():
     js = open(os.path.join(ROOT, "crack_ui.js"), encoding="utf-8").read()
     for needle in ("Drift Crack", "/status", "/action?name=", "X-Requested-With", "Diagnose", "Run agent now",
@@ -1123,7 +1365,9 @@ def test_ui_and_repo_files():
         assert r.returncode == 0, r.stderr
 
     vj = dc.read_json(os.path.join(ROOT, "version.json"))
-    assert vj and vj.get("version") == "0.1.0", vj
+    assert vj and vj.get("version") == "0.1.1", vj
+    assert ap.CRACK_VERSION == "0.1.1" and dc.CRACK_VERSION == "0.1.1", (ap.CRACK_VERSION, dc.CRACK_VERSION)
+    assert 'var VERSION = "0.1.1";' in js, "crack_ui.js version"
     files = vj.get("files", {})
     for name in ("DriftSetup.exe", "DriftAutoPatch.exe", "drift_core.py", "drift_autopatch.py", "crack_ui.js"):
         assert name in files and files[name].get("sha256") and files[name].get("url"), name
@@ -1131,17 +1375,18 @@ def test_ui_and_repo_files():
     assert hj and hj.get("drift", {}).get("exe_sha256") == dc.EXPECTED_EXE_SHA256, hj
     assert hj.get("drift", {}).get("zip_sha256") == dc.EXPECTED_ZIP_SHA256, hj
     assert os.path.isfile(os.path.join(ROOT, "README.md"))
-    assert os.path.isfile(os.path.join(ROOT, "notes_v0.1.0.md"))
+    assert os.path.isfile(os.path.join(ROOT, "notes_v0.1.1.md"))
     assert os.path.isfile(os.path.join(ROOT, ".gitignore"))
     src = open(os.path.join(INSTALLER_DIR, "DriftSetup.py"), encoding="utf-8").read()
     for flag in ("--silent", "--repair", "--dir", "--test"):
         assert flag in src, flag
+    assert "Setup 0.1.1" in src, "DriftSetup.py version"
 
 
 def test_misc_helpers():
     with sandbox() as sb:
         # version helpers
-        assert ap._ver_tuple("0.1.0") == (0, 1, 0) and ap._ver_tuple("bad") == (0,)
+        assert ap._ver_tuple("0.1.1") == (0, 1, 1) and ap._ver_tuple("bad") == (0,)
         assert ap.load_version() == ap.CRACK_VERSION
         ap.save_version("0.9.0")
         assert ap.load_version() == "0.9.0"
@@ -1186,6 +1431,567 @@ def test_misc_helpers():
             assert isinstance(st["log"], list) and isinstance(st["settings"], dict)
 
 
+class FakeKernel32:
+    def __init__(self, fail_protect=False, fail_write=False, old_prot=0x02, module_base=0x140000000):
+        self.calls = []
+        self.fail_protect = fail_protect
+        self.fail_write = fail_write
+        self.old_prot = old_prot
+        self.module_base = module_base
+        self.last = 0
+        self.handle = 0x1234
+
+    def OpenProcess(self, access, inherit, pid):
+        self.calls.append(("open", int(access), bool(inherit), int(pid)))
+        return self.handle if int(pid) == 1234 else 0
+
+    def CloseHandle(self, handle):
+        self.calls.append(("close", handle))
+        return 1
+
+    def GetLastError(self):
+        return self.last
+
+    def VirtualProtectEx(self, handle, addr, size, newprot, oldp):
+        a = int(addr.value) if hasattr(addr, "value") else int(addr)
+        self.calls.append(("protect", a, int(size), int(newprot)))
+        if self.fail_protect:
+            self.last = 5
+            return 0
+        if int(newprot) == kg.PAGE_READWRITE and hasattr(oldp, "_obj"):
+            oldp._obj.value = self.old_prot
+        return 1
+
+    def WriteProcessMemory(self, handle, addr, data, size, gotp):
+        a = int(addr.value) if hasattr(addr, "value") else int(addr)
+        self.calls.append(("write", a, bytes(data), int(size)))
+        if self.fail_write:
+            gotp._obj.value = 0
+            self.last = 299
+            return 0
+        gotp._obj.value = int(size)
+        return 1
+
+    def ReadProcessMemory(self, handle, addr, buf, size, gotp):
+        a = int(addr.value) if hasattr(addr, "value") else int(addr)
+        self.calls.append(("read", a, int(size)))
+        data = b"\x01\x02\x03\x04"[:int(size)]
+        ctypes.memmove(buf, data, len(data))
+        gotp._obj.value = len(data)
+        return 1
+
+    def FlushInstructionCache(self, handle, addr, size):
+        a = int(addr.value) if hasattr(addr, "value") else int(addr)
+        self.calls.append(("flush", a, int(size)))
+        return 1
+
+    def K32EnumProcessModules(self, handle, mods, size, needed):
+        self.calls.append(("enum", handle, int(size)))
+        if hasattr(needed, "_obj"):
+            needed._obj.value = 8
+        try:
+            mods[0] = 0x77
+        except Exception:
+            pass
+        return 1
+
+    def K32GetModuleInformation(self, handle, mod, info, size):
+        self.calls.append(("modinfo", handle, mod, int(size)))
+        if hasattr(info, "_obj"):
+            info._obj.lpBaseOfDll = self.module_base
+        return 1
+
+
+class FakeMemory:
+    def __init__(self, min_rva, max_end, base=0x140000000, pid=1234, fail_open=False, fail_base=False,
+                 fail_addr=None, corrupt_addr=None):
+        self.base_addr = base
+        self.pid = pid
+        self.fail_open = fail_open
+        self.fail_base = fail_base
+        self.fail_addr = fail_addr
+        self.corrupt_addr = corrupt_addr
+        self.min_rva = min_rva
+        self.data = bytearray(b"\xAA" * (max_end - min_rva))
+        self.opened = []
+        self.writes = []
+        self.closed = 0
+
+    def _off(self, addr, size):
+        off = int(addr) - self.base_addr - self.min_rva
+        if off < 0 or off + int(size) > len(self.data):
+            return None
+        return off
+
+    def open_process(self, pid, access=kg.PROCESS_ACCESS):
+        self.opened.append(int(pid))
+        if self.fail_open or int(pid) != self.pid:
+            return None
+        return 0x55
+
+    def close(self, handle):
+        self.closed += 1
+
+    def last_error(self):
+        return 5
+
+    def base(self, handle):
+        return None if self.fail_base else self.base_addr
+
+    def read(self, handle, addr, size):
+        off = self._off(addr, size)
+        if off is None:
+            return None
+        return bytes(self.data[off:off + int(size)])
+
+    def write(self, handle, addr, data):
+        data = bytes(data)
+        self.writes.append((int(addr), data))
+        if self.fail_addr is not None and int(addr) == int(self.fail_addr):
+            return False, "boom"
+        off = self._off(addr, len(data))
+        if off is None:
+            return False, "bad addr"
+        if self.corrupt_addr is not None and int(addr) == int(self.corrupt_addr):
+            self.data[off:off + len(data)] = b"\x00" * len(data)
+        else:
+            self.data[off:off + len(data)] = data
+        return True, "ok"
+
+
+class _FakeRun:
+    def __init__(self, stdout="", rc=0):
+        self.stdout = stdout
+        self.returncode = rc
+
+
+def kg_request(nonce="26f7d2be4c1e7c14d0e2cd8137fb9c07"):
+    return {
+        "client_type": "drift",
+        "key": "DRIFT-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG",
+        "hwid": "6204c0ebe353a1da467344be98e8c8e87fbb36f74f6555604c5911a6db439cf7",
+        "nonce": nonce,
+        "pc_username": "Administrator",
+        "release_channel": "main",
+        "release_id": "26a48fb39990cc51de45e4f1dcd994e0",
+        "release_version": "1.3.68",
+        "signature": "854fd84c30a5f0250311931ddb7689b4c90a8d2bd9010d1831a9d33df345bc6f",
+        "text_sha256": "9fc2582f2a8784a6884e1236e7cdb07035546d8cfa399a1ee3476e8d03257647",
+        "timestamp": 1798663694,
+        "file_sha256": "7e16069f9d3d4a23fcf099fb6c41791d1a9b476f166e84fb312c19896d5c46df",
+    }
+
+
+def kg_manifest_fixture():
+    orig = kg.make_keypair()
+    payload = {
+        "channel": "main",
+        "file_sha256": "b" * 64,
+        "kind": "release_manifest",
+        "release_id": "a" * 32,
+        "text_sha256": "c" * 64,
+        "version": "1.3.68",
+    }
+    manifest = {
+        "release_id": payload["release_id"],
+        "version": payload["version"],
+        "channel": payload["channel"],
+        "file_sha256": payload["file_sha256"],
+        "text_sha256": payload["text_sha256"],
+        "download_url": "https://gitlab.com/rackjhon81/drift/-/raw/main/archives/Drift.zip?inline=false",
+    }
+    manifest["release_signature"] = kg.sign_token(payload, orig["priv"])
+    raw = json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+    return raw, payload, orig
+
+
+def test_keygate_proof_server():
+    with sandbox() as sb:
+        # spec table matches DRIFT_KEY_PLAN.md / PROOF_VERIFY.md
+        assert kg.KEY_SPECS["keyA"] == {"va": 0x140A34E70, "rva": 0xA34E70, "file_off": 0xA33C70, "size": 294,
+                                        "init": 0x4D, "addc": 0x5D, "subc": 0x41}
+        assert kg.KEY_SPECS["ctxA"] == {"va": 0x140A34FA0, "rva": 0xA34FA0, "file_off": 0xA33DA0, "size": 64,
+                                        "init": 0xD7, "addc": 7, "subc": 0x1B}
+        assert kg.KEY_SPECS["keyB"] == {"va": 0x140A34FE0, "rva": 0xA34FE0, "file_off": 0xA33DE0, "size": 294,
+                                        "init": 2, "addc": -0x5E, "subc": 0x65}
+        assert kg.KEY_SPECS["ctxB"] == {"va": 0x140A35110, "rva": 0xA35110, "file_off": 0xA33F10, "size": 64,
+                                        "init": 0x78, "addc": -8, "subc": 0x3F}
+
+        # encode/decode round-trip for all 4 specs
+        for name, sp in kg.KEY_SPECS.items():
+            data = bytes((i * 37 + 11) & 0xFF for i in range(sp["size"]))
+            enc = kg.encode_blob(data, sp["init"], sp["addc"], sp["subc"])
+            assert enc != data and len(enc) == sp["size"], name
+            assert kg.decode_blob(enc, sp["init"], sp["addc"], sp["subc"]) == data, name
+
+        keydir = sb.path("keygate")
+        keys = kg.ensure_keys(keydir)
+        for name in ("keyA", "keyB"):
+            suffix = name[-1]
+            assert len(keys["der" + suffix]) == 294
+            assert len(keys["pin" + suffix]) == 64
+            assert keys["pin" + suffix] == hashlib.sha256(keys["der" + suffix]).hexdigest()
+            n, e = kg.parse_spki(keys["der" + suffix])
+            assert n.bit_length() == 2048 and e == 65537
+            for ext in (".pem", ".der", "_pin.txt"):
+                assert os.path.isfile(os.path.join(keydir, name + ext)), name + ext
+        keys2 = kg.ensure_keys(keydir)
+        assert keys2["pinA"] == keys["pinA"] and keys2["pinB"] == keys["pinB"]
+        assert keys2["derA"] == keys["derA"] and keys2["derB"] == keys["derB"]
+
+        blobs = kg.make_blobs(keys["derA"], keys["pinA"], keys["derB"], keys["pinB"])
+        assert [b["name"] for b in blobs] == ["keyA", "ctxA", "keyB", "ctxB"]
+        for b in blobs:
+            sp = kg.KEY_SPECS[b["name"]]
+            assert b["size"] == sp["size"] and b["va"] == sp["va"] and b["rva"] == sp["rva"]
+            assert len(b["encoded"]) == sp["size"] and len(b["plain"]) == sp["size"]
+            assert kg.decode_blob(b["encoded"], sp["init"], sp["addc"], sp["subc"]) == b["plain"]
+            assert b["plain_sha256"] == hashlib.sha256(b["plain"]).hexdigest()
+        assert kg.decode_key_blob("ctxA", blobs[1]["encoded"]).decode("ascii") == keys["pinA"]
+        blob_file = sb.path("patch_blobs.json")
+        kg.save_blobs(blob_file, blobs)
+        loaded = kg.load_blobs(blob_file)
+        assert len(loaded) == 4
+        for a, b in zip(blobs, loaded):
+            assert a["name"] == b["name"] and a["encoded"] == b["encoded"] and a["plain"] == b["plain"]
+        try:
+            kg.make_blobs(keys["derA"], "0" * 64, keys["derB"], keys["pinB"])
+            raise AssertionError("bad pin should fail")
+        except ValueError:
+            pass
+        try:
+            kg.encode_key_blob("keyA", b"short")
+            raise AssertionError("bad size should fail")
+        except ValueError:
+            pass
+
+        # sign/verify token: standard padded base64, pin check, tamper check
+        payload = {"kind": "activation_proof", "selftest": True}
+        tok = kg.sign_token(payload, keys["privA"])
+        p_b64, s_b64 = tok.split(".")
+        raw = base64.b64decode(p_b64, validate=True)
+        sig = base64.b64decode(s_b64, validate=True)
+        assert len(sig) == 256 and json.loads(raw) == payload
+        ok, raw2 = kg.verify_token(tok, keys["derA"], keys["pinA"])
+        assert ok is True and raw2 == raw
+        assert kg.verify_token(tok, keys["derB"], keys["pinB"])[0] is False
+        assert kg.verify_token(tok, keys["derA"], "0" * 64)[0] is False
+        bad = tok[:-1] + ("A" if tok[-1] != "A" else "B")
+        assert kg.verify_token(bad, keys["derA"], keys["pinA"])[0] is False
+        assert kg.decode_token("a-b.a_b") == (None, None)
+        assert kg.verify_token("a-b.a_b", keys["derA"], keys["pinA"])[0] is False
+
+        # /validate reply is dynamic and carries every proofA field
+        req = kg_request()
+        session = "0123456789abcdef" * 4
+        now = 1798663694
+        resp = kg.validate_reply(req, keys["privA"], now=now, session_token=session)
+        assert resp["valid"] is True and resp["error"] is False
+        assert resp["key_id"] == kg.KEY_ID and resp["expires_at"] == kg.EXPIRES_AT
+        assert resp["session_token"] == session
+        want_mac = hmac.new(hashlib.sha256(session.encode()).digest(), kg.ASSET_MAC.encode(), hashlib.sha256).hexdigest()
+        assert resp["asset_mac"] == want_mac
+        ok, raw = kg.verify_token(resp["activation_token"], keys["derA"], keys["pinA"])
+        assert ok is True
+        pl = json.loads(raw)
+        assert pl["kind"] == "activation_proof" and len(pl["kind"]) == 16
+        assert pl["hwid"] == req["hwid"] and pl["request_nonce"] == req["nonce"]
+        assert pl["key_id"] == resp["key_id"] and pl["license_expires_at"] == resp["expires_at"]
+        assert pl["release_id"] == req["release_id"] and pl["release_channel"] == req["release_channel"]
+        assert pl["text_sha256"] == req["text_sha256"] and pl["file_sha256"] == req["file_sha256"]
+        assert pl["asset_sha256"] == kg.ASSET_MAC
+        assert pl["session_token_sha256"] == hashlib.sha256(session.encode()).hexdigest()
+        assert pl["exp"] == now + 3600 and pl["iat"] == now
+        assert pl["exp"] != 0 and pl["iat"] != 0
+
+        req2 = kg_request("ffeeddccbbaa99887766554433221100")
+        resp2 = kg.validate_reply(req2, keys["privA"], now=now + 1)
+        assert resp2["session_token"] != resp["session_token"]
+        assert len(resp2["session_token"]) == 64 and all(c in "0123456789abcdef" for c in resp2["session_token"])
+        assert resp2["activation_token"] != resp["activation_token"]
+        ok, raw2 = kg.verify_token(resp2["activation_token"], keys["derA"], keys["pinA"])
+        assert ok is True and json.loads(raw2)["request_nonce"] == req2["nonce"]
+        resp3 = kg.validate_reply(req2, keys["privA"])
+        pl3 = json.loads(kg.verify_token(resp3["activation_token"], keys["derA"], keys["pinA"])[1])
+        real_now = int(time.time())
+        assert real_now < pl3["exp"] + 300 and pl3["iat"] <= real_now + 300
+        assert kg.redeem_reply() == {"success": True, "error": False}
+        assert kg.activate_reply() == {"activated": True}
+        assert kg.missing_fields(req) == []
+        assert set(kg.missing_fields({"hwid": "x"})) == set(kg.REQUIRED_FIELDS) - {"hwid"}
+
+        # manifest: Strategy 1 serves bytes unchanged; Strategy 2 re-signs same payload
+        raw_manifest, payload_claims, orig = kg_manifest_fixture()
+        ok, pl_bytes = kg.verify_manifest_signature(raw_manifest, orig["der"])
+        assert ok is True
+        assert pl_bytes == json.dumps(payload_claims, separators=(",", ":"), sort_keys=True).encode()
+        assert kg.prepare_manifest(raw_manifest, keys["privA"], resign=False) == raw_manifest
+        try:
+            kg.prepare_manifest(raw_manifest, None, resign=True)
+            raise AssertionError("resign needs priv")
+        except ValueError:
+            pass
+        resigned = kg.resign_manifest(raw_manifest, keys["privA"])
+        assert kg.verify_manifest_signature(resigned, keys["derA"])[0] is True
+        assert kg.verify_manifest_signature(resigned, orig["der"])[0] is False
+        assert kg.manifest_payload(json.loads(resigned)) == pl_bytes
+        old_obj = json.loads(raw_manifest)
+        new_obj = json.loads(resigned)
+        for k in ("release_id", "version", "channel", "file_sha256", "text_sha256", "download_url"):
+            assert new_obj[k] == old_obj[k], k
+        rp, rs = new_obj["release_signature"].split(".")
+        assert base64.b64decode(rp, validate=True) == pl_bytes
+        assert len(base64.b64decode(rs, validate=True)) == 256
+        mpath = sb.path("manifest.json")
+        kg.save_manifest(mpath, raw_manifest)
+        assert kg.load_manifest(mpath) == raw_manifest
+
+        # service dispatch: endpoints + dynamic replies + hook + records/log
+        calls = []
+
+        def hook(r):
+            calls.append(r.get("nonce"))
+            return {"ok": True}
+
+        log_file = sb.path("proof_requests.log")
+        svc = kg.KeyGateService(keys["privA"], raw_manifest, validate_hook=hook, log_path=log_file,
+                                clock=lambda: 1800000000)
+        status, data, info = svc.dispatch("GET", kg.MANIFEST_PATH, b"", {"User-Agent": "DriftClient/1.0"})
+        assert status == 200 and data == raw_manifest and info["kind"] == "manifest"
+        status, data, info = svc.dispatch("POST", kg.VALIDATE_PATH, json.dumps(req).encode(),
+                                          {"User-Agent": "DriftClient/1.0", "Content-Type": "application/json"})
+        assert status == 200
+        r1 = json.loads(data)
+        assert r1["valid"] is True and r1["error"] is False
+        ok, raw = kg.verify_token(r1["activation_token"], keys["derA"], keys["pinA"])
+        assert ok is True and json.loads(raw)["request_nonce"] == req["nonce"]
+        assert calls == [req["nonce"]] and info["nonce_echo"] == req["nonce"]
+        assert info["exp"] == 1800000000 + 3600 and info["iat"] == 1800000000
+        status, data, info = svc.dispatch("POST", kg.VALIDATE_PATH, json.dumps(req2).encode())
+        assert status == 200
+        r2 = json.loads(data)
+        assert r2["session_token"] != r1["session_token"] and calls == [req["nonce"], req2["nonce"]]
+        status, data, info = svc.dispatch("POST", kg.VALIDATE_PATH, b'{"hwid":"x"}')
+        assert status == 400 and "nonce" in json.loads(data)["missing"]
+        status, data, info = svc.dispatch("POST", kg.VALIDATE_PATH, b"not json")
+        assert status == 400 and json.loads(data)["error"] == "bad json"
+        status, data, info = svc.dispatch("POST", kg.REDEEM_PATH, b"{}")
+        assert status == 200 and json.loads(data) == {"success": True, "error": False}
+        status, data, info = svc.dispatch("GET", kg.ACTIVATE_PATH + "?hwid=abc", b"",
+                                          {"X-Activation-Proof": "tok"})
+        assert status == 200 and json.loads(data) == {"activated": True}
+        assert info["hwid_q"] == "abc" and info["x_activation_proof_len"] == 3
+        status, data, info = svc.dispatch("GET", "/nope")
+        assert status == 404 and json.loads(data)["error"] == "not found"
+        recs = svc.snapshot()
+        lines = open(log_file, encoding="utf-8").read().splitlines()
+        assert len(lines) == len(recs) and all(isinstance(json.loads(x), dict) for x in lines)
+        assert any(r.get("nonce_echo") == req["nonce"] for r in recs)
+
+        def bad_hook(r):
+            raise RuntimeError("hook boom")
+
+        svc_bad = kg.KeyGateService(keys["privA"], raw_manifest, validate_hook=bad_hook, clock=lambda: 1800000000)
+        status, data, info = svc_bad.dispatch("POST", kg.VALIDATE_PATH, json.dumps(req).encode())
+        assert status == 200 and "hook_error" in info and json.loads(data)["valid"] is True
+
+        # plain HTTP server on loopback
+        srv = kg.ProofServer(service=svc, host="127.0.0.1", port=0)
+        srv.start()
+        try:
+            base = "http://127.0.0.1:%d" % srv.port
+            code, hdrs, body = http_req(base + kg.MANIFEST_PATH)
+            assert code == 200 and body == raw_manifest, code
+            code, _h, body = http_req(base + kg.VALIDATE_PATH, method="POST",
+                                      headers={"Content-Type": "application/json"},
+                                      data=json.dumps(kg_request("1234")).encode())
+            assert code == 200
+            r3 = json.loads(body)
+            assert kg.verify_token(r3["activation_token"], keys["derA"], keys["pinA"])[0] is True
+            code, _h, body = http_req(base + kg.ACTIVATE_PATH + "?hwid=x")
+            assert code == 200 and json.loads(body)["activated"] is True
+            code, _h, body = http_req(base + "/missing")
+            assert code == 404
+        finally:
+            srv.stop()
+
+        # TLS server with generated self-signed cert
+        cert, ckey = kg.ensure_self_signed_cert(sb.path("tls.crt"), sb.path("tls.key"), host=kg.KEY_HOST)
+        assert os.path.isfile(cert) and os.path.isfile(ckey)
+        assert kg.ensure_self_signed_cert(cert, ckey) == (cert, ckey)
+        srv_tls = kg.ProofServer(priv=keys["privA"], manifest_bytes=raw_manifest, host="127.0.0.1", port=0,
+                                 cert=cert, cert_key=ckey)
+        srv_tls.start()
+        try:
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen("https://127.0.0.1:%d%s" % (srv_tls.port, kg.MANIFEST_PATH),
+                                        context=ctx, timeout=10) as r:
+                assert r.status == 200 and r.read() == raw_manifest
+        finally:
+            srv_tls.stop()
+
+
+def test_keygate_blob_patch():
+    keys = kg.ensure_keys(tempfile.mkdtemp(prefix="drift-kg-"))
+    try:
+        blobs = kg.make_blobs(keys["derA"], keys["pinA"], keys["derB"], keys["pinB"])
+        min_rva = min(b["rva"] for b in blobs)
+        max_end = max(b["rva"] + b["size"] for b in blobs)
+        base = 0x140000000
+
+        fake = FakeMemory(min_rva, max_end, base=base)
+        res = kg.patch_process(1234, blobs, api=fake)
+        assert res["ok"] is True and res["detail"] == "all 4 blobs patched", res
+        assert res["base"] == base and len(res["blobs"]) == 4
+        assert fake.opened == [1234] and fake.closed == 1 and len(fake.writes) == 4
+        for item, b in zip(res["blobs"], blobs):
+            assert item["name"] == b["name"] and item["write"] == "ok"
+            assert item["changed"] is True and item["decode_match"] is True
+            assert item["va"] == base + b["rva"]
+            got = fake.read(0x55, base + b["rva"], b["size"])
+            sp = kg.KEY_SPECS[b["name"]]
+            assert kg.decode_blob(got, sp["init"], sp["addc"], sp["subc"]) == b["plain"]
+
+        # idempotent second patch
+        res2 = kg.patch_process(1234, blobs, api=fake)
+        assert res2["ok"] is True and all(x["changed"] is False and x["decode_match"] for x in res2["blobs"])
+
+        # failure paths
+        fake_open = FakeMemory(min_rva, max_end, base=base, fail_open=True)
+        res = kg.patch_process(1234, blobs, api=fake_open)
+        assert res["ok"] is False and "OpenProcess err 5" in res["detail"] and fake_open.closed == 0
+        fake_base = FakeMemory(min_rva, max_end, base=base, fail_base=True)
+        res = kg.patch_process(1234, blobs, api=fake_base)
+        assert res["ok"] is False and "module base" in res["detail"] and fake_base.closed == 1
+        fake_fail = FakeMemory(min_rva, max_end, base=base, fail_addr=base + blobs[2]["rva"])
+        res = kg.patch_process(1234, blobs, api=fake_fail)
+        assert res["ok"] is False and res["detail"] == "patch failed"
+        assert res["blobs"][2]["write"] == "boom" and fake_fail.closed == 1
+        fake_bad = FakeMemory(min_rva, max_end, base=base, corrupt_addr=base + blobs[0]["rva"])
+        res = kg.patch_process(1234, blobs, api=fake_bad)
+        assert res["ok"] is False and res["blobs"][0]["decode_match"] is False and fake_bad.closed == 1
+
+        # Win32Memory uses VirtualProtectEx -> WriteProcessMemory -> restore -> flush
+        fk = FakeKernel32()
+        mem = kg.Win32Memory(k32=fk)
+        handle = mem.open_process(1234)
+        assert handle == fk.handle
+        assert mem.base(handle) == 0x140000000
+        ok, msg = mem.write(handle, 0x140A34E70, b"abcd")
+        assert ok is True and msg == "ok", (ok, msg)
+        names = [c[0] for c in fk.calls]
+        assert names.count("protect") == 2 and names.count("write") == 1 and names.count("flush") == 1
+        i_new = fk.calls.index(("protect", 0x140A34E70, 4, kg.PAGE_READWRITE))
+        i_write = fk.calls.index(("write", 0x140A34E70, b"abcd", 4))
+        i_restore = fk.calls.index(("protect", 0x140A34E70, 4, 0x02))
+        i_flush = fk.calls.index(("flush", 0x140A34E70, 4))
+        assert i_new < i_write < i_restore < i_flush, fk.calls
+        assert mem.read(handle, 0x140000000, 4) == b"\x01\x02\x03\x04"
+        mem.close(handle)
+        assert any(c[0] == "close" for c in fk.calls)
+
+        fk_p = FakeKernel32(fail_protect=True)
+        ok, msg = kg.Win32Memory(k32=fk_p).write(1, 0x1000, b"ab")
+        assert ok is False and msg == "VirtualProtectEx err 5", msg
+        assert not any(c[0] == "write" for c in fk_p.calls)
+
+        fk_w = FakeKernel32(fail_write=True)
+        ok, msg = kg.Win32Memory(k32=fk_w).write(1, 0x1000, b"ab")
+        assert ok is False and msg.startswith("WriteProcessMemory") and "wrote=0 err=299" in msg, msg
+        assert [c[0] for c in fk_w.calls].count("protect") == 2
+        assert any(c[0] == "flush" for c in fk_w.calls)
+
+        # tasklist pid parser
+        out = '"Drift.exe","4732","Console","1","120,000 K"\r\n'
+        assert kg.find_process_pids("Drift.exe", run=lambda cmd: _FakeRun(out)) == [4732]
+        assert kg.find_process_pids("Drift.exe", run=lambda cmd: _FakeRun('"Other.exe","1","Console"\n')) == []
+        assert kg.find_process_pids("Drift.exe", run=lambda cmd: _FakeRun("")) == []
+
+        def boom_run(cmd):
+            raise OSError("no tasklist")
+
+        assert kg.find_process_pids("Drift.exe", run=boom_run) == []
+    finally:
+        shutil.rmtree(keys["dir"], ignore_errors=True)
+
+
+def test_keygate_loader_integration():
+    with sandbox() as sb:
+        raw, payload_claims, orig = kg_manifest_fixture()
+        prep = ap.keygate_prepare(manifest_bytes=raw)
+        assert prep["ok"] is True, prep
+        assert ap.KEYGATE_DIR == os.path.join(sb.config, "keygate")
+        assert os.path.isdir(ap.KEYGATE_DIR)
+        for name in ("keyA.pem", "keyA.der", "keyA_pin.txt", "keyB.pem", "keyB.der", "keyB_pin.txt",
+                     "patch_blobs.json", "active-release.json", "server.crt", "server.key"):
+            assert os.path.isfile(os.path.join(ap.KEYGATE_DIR, name)), name
+        assert len(prep["blob_list"]) == 4 and prep["blobs"] == 4
+        keys = kg.load_keys(ap.KEYGATE_DIR)
+        assert prep["pins"]["keyA"] == keys["pinA"] and prep["pins"]["keyB"] == keys["pinB"]
+        assert len(kg.load_blobs(ap.KEYGATE_BLOBS)) == 4
+        assert kg.load_manifest(ap.KEYGATE_MANIFEST) == raw
+        prep2 = ap.keygate_prepare(manifest_bytes=raw)
+        assert prep2["ok"] is True and prep2["pins"] == prep["pins"]
+
+        kgm = ap._keygate()
+        assert kgm is not None and hasattr(kgm, "validate_reply") and hasattr(kgm, "patch_process")
+        fake_calls = []
+
+        def fake_patch(pid, blobs, api=None, base=None):
+            fake_calls.append((pid, len(blobs)))
+            return {"ok": True, "pid": pid, "base": 0x140000000, "detail": "fake patched", "blobs": []}
+
+        with Patched(kgm, find_process_pids=lambda name: [77], patch_process=fake_patch):
+            res = ap.keygate_patch(blobs=prep["blob_list"])
+            assert res["ok"] is True and res["pid"] == 77 and fake_calls == [(77, 4)], res
+        with Patched(kgm, find_process_pids=lambda name: []):
+            res = ap.keygate_patch(blobs=prep["blob_list"])
+            assert res["ok"] is False and "not running" in res["error"], res
+
+        fake_calls.clear()
+        with Patched(kgm, find_process_pids=lambda name: [123], patch_process=fake_patch):
+            srv, info = ap.keygate_start_server(manifest_bytes=raw, host="127.0.0.1", port=0,
+                                                auto_patch=True, use_tls=False)
+            assert srv is not None and info["ok"] is True, info
+            assert "keys" not in info and "blob_list" not in info and "manifest_bytes" not in info
+            try:
+                base_url = "http://127.0.0.1:%d" % info["port"]
+                code, _h, body = http_req(base_url + kg.MANIFEST_PATH)
+                assert code == 200 and body == raw, code
+                req = kg_request("abcd1234")
+                code, _h, body = http_req(base_url + kg.VALIDATE_PATH, method="POST",
+                                          headers={"Content-Type": "application/json"},
+                                          data=json.dumps(req).encode())
+                assert code == 200
+                resp = json.loads(body)
+                ok, raw_tok = kg.verify_token(resp["activation_token"], keys["derA"], keys["pinA"])
+                assert ok is True and json.loads(raw_tok)["request_nonce"] == "abcd1234"
+                assert fake_calls == [(123, 4)], fake_calls
+                req2 = kg_request("ef567890")
+                code, _h, body = http_req(base_url + kg.VALIDATE_PATH, method="POST",
+                                          headers={"Content-Type": "application/json"},
+                                          data=json.dumps(req2).encode())
+                assert code == 200 and json.loads(body)["session_token"] != resp["session_token"]
+                assert fake_calls == [(123, 4)], fake_calls
+            finally:
+                srv.stop()
+
+        # docs + packaging references
+        readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+        assert "drift_keygate.py" in readme and "Key gate" in readme
+        notes = open(os.path.join(ROOT, "notes_v0.1.1.md"), encoding="utf-8").read()
+        assert "drift_keygate.py" in notes
+        assert os.path.isfile(os.path.join(ROOT, "KEYGATE.md"))
+        build_src = open(os.path.join(ROOT, "build.py"), encoding="utf-8").read()
+        assert "drift_keygate.py" in build_src
+        setup_src = open(os.path.join(INSTALLER_DIR, "DriftSetup.py"), encoding="utf-8").read()
+        assert "drift_keygate.py" in setup_src
+        assert "drift_keygate.py" in ap.UPDATE_FILES
+        vj = dc.read_json(os.path.join(ROOT, "version.json"))
+        entry = vj.get("files", {}).get("drift_keygate.py")
+        assert entry and entry.get("sha256") and entry.get("url"), entry
+
+
 TESTS = [
     test_latest_release_parse,
     test_download_zip,
@@ -1197,8 +2003,14 @@ TESTS = [
     test_agent_cases,
     test_repair_and_requests,
     test_panel_api,
+    test_mei_in_use,
+    test_task_register_and_repeat,
+    test_task_check_parse_and_transient,
     test_ui_and_repo_files,
     test_misc_helpers,
+    test_keygate_proof_server,
+    test_keygate_blob_patch,
+    test_keygate_loader_integration,
 ]
 
 

@@ -3,7 +3,7 @@
   if (window.__driftCrack) return;
   window.__driftCrack = true;
 
-  var VERSION = "0.1.0";
+  var VERSION = "0.1.1";
   var REPO = "https://github.com/ezurinho/drift-crack";
   var S = { status: null, open: false, busy: false, confirm: false, pollUntil: 0, timer: 0, out: [], pending: null, actionAt: 0 };
 
@@ -165,6 +165,8 @@
 
   function taskText(st) {
     var t = st.task || {}, rk = st.run_key || "";
+    if (t.unknown) return { text: "unknown (schtasks did not answer)", cls: "warn" };
+    if (t.exists && t.enabled && t.repeat_missing) return { text: "no 2-minute repeat (DriftAutoPatch)", cls: "bad" };
     if (t.exists && t.enabled) return { text: "registered (DriftAutoPatch)", cls: "ok" };
     if (t.exists) return { text: "disabled (DriftAutoPatch)", cls: "bad" };
     if (rk) return { text: "Run key only", cls: "warn" };

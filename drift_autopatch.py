@@ -20,7 +20,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CRACK_VERSION = "0.1.0"
+CRACK_VERSION = "0.1.1"
 APP_NAME = "Drift Crack"
 POLL_SECONDS = 5
 RELEASE_EVERY = 600
@@ -32,7 +32,7 @@ UPDATE_MANIFEST = os.environ.get("DRIFT_UPDATE_URL", "https://raw.githubusercont
 UPDATE_EVERY = 3600
 UPDATE_RETRY = 120
 UPDATE_RETRIES_MAX = 2
-UPDATE_FILES = ("drift_core.py", "drift_autopatch.py", "DriftAutoPatch.exe", "crack_ui.js")
+UPDATE_FILES = ("drift_core.py", "drift_keygate.py", "drift_autopatch.py", "DriftAutoPatch.exe", "crack_ui.js")
 PANEL_PORT = int(os.environ.get("DRIFT_PANEL_PORT", "18446") or 18446)
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DriftCrack"
@@ -51,6 +51,7 @@ def set_base_dir(base):
     global BASE_DIR, INSTALL_DIR, CONFIG_DIR, WORK, CACHE_DIR, LOG, STATE, VERSION_FILE
     global AGENT_MEMORY_FILE, SETTINGS_FILE, WATCH_FILE, AGENT_FILE, REPAIR_FILE, DIAGNOSE_FILE
     global INSTALL_INFO, TOKEN_FILE
+    global KEYGATE_DIR, KEYGATE_MANIFEST, KEYGATE_BLOBS, KEYGATE_CERT, KEYGATE_CERT_KEY, KEYGATE_LOG
     BASE_DIR = os.path.abspath(base)
     INSTALL_DIR = os.path.join(BASE_DIR, "Drift")
     CONFIG_DIR = os.path.join(BASE_DIR, "Config")
@@ -67,6 +68,12 @@ def set_base_dir(base):
     DIAGNOSE_FILE = os.path.join(CONFIG_DIR, "drift-diagnose.json")
     INSTALL_INFO = os.path.join(CONFIG_DIR, "drift-install.json")
     TOKEN_FILE = os.path.join(CONFIG_DIR, "drift-api-token.txt")
+    KEYGATE_DIR = os.path.join(CONFIG_DIR, "keygate")
+    KEYGATE_MANIFEST = os.path.join(KEYGATE_DIR, "active-release.json")
+    KEYGATE_BLOBS = os.path.join(KEYGATE_DIR, "patch_blobs.json")
+    KEYGATE_CERT = os.path.join(KEYGATE_DIR, "server.crt")
+    KEYGATE_CERT_KEY = os.path.join(KEYGATE_DIR, "server.key")
+    KEYGATE_LOG = os.path.join(KEYGATE_DIR, "proof_requests.log")
 
 
 set_base_dir(_base_from_env())
@@ -141,6 +148,7 @@ def save_state(state):
 
 
 CORE_CACHE = {"path": None, "mtime": None, "mod": None}
+KEYGATE_CACHE = {"path": None, "mtime": None, "mod": None}
 _JS_CACHE = {"path": None, "mtime": None, "text": None}
 
 
@@ -171,6 +179,36 @@ def _core():
         return dc
     except Exception as e:
         log("core unavailable: %s" % e)
+        return None
+
+
+def _keygate():
+    """Load drift_keygate.py from disk (so self-updates apply), else the bundled module."""
+    try:
+        here = os.path.dirname(os.path.abspath(__file__))
+        cands = [
+            os.path.join(WORK, "drift_keygate.py"),
+            os.path.join(os.path.dirname(WORK), "drift_keygate.py"),
+            os.path.join(here, "drift_keygate.py"),
+        ]
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            cands.append(os.path.join(meipass, "drift_keygate.py"))
+        for p in cands:
+            if os.path.isfile(p):
+                mt = os.path.getmtime(p)
+                if KEYGATE_CACHE["path"] == p and KEYGATE_CACHE["mtime"] == mt and KEYGATE_CACHE["mod"] is not None:
+                    return KEYGATE_CACHE["mod"]
+                import importlib.util
+                spec = importlib.util.spec_from_file_location("drift_keygate", p)
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                KEYGATE_CACHE.update({"path": p, "mtime": mt, "mod": mod})
+                return mod
+        import drift_keygate as kg
+        return kg
+    except Exception as e:
+        log("keygate unavailable: %s" % e)
         return None
 
 
@@ -676,8 +714,14 @@ def start_watcher_process(exe_path=None, wait=True):
     return _wait_heartbeat(12) if wait else True
 
 
+def _task_fallback_args(cmd):
+    return ["/Create", "/TN", AGENT_TASK, "/TR", '"%s" %s' % (cmd["command"], cmd["arguments"]),
+            "/SC", "MINUTE", "/MO", "2", "/RL", "LIMITED", "/F"]
+
+
 def register_task(exe_path=None):
-    """Register the DriftAutoPatch task (every 2 min + at logon). Falls back to the HKCU Run key."""
+    """Register the DriftAutoPatch task (every 2 min + at logon).
+    Tries the XML twice, then a 2-minute MINUTE fallback, then the HKCU Run key."""
     exe_path = exe_path or os.path.join(INSTALL_DIR, "Drift.exe")
     if SYSTEM_DISABLED:
         return {"ok": True, "how": "sandbox", "started": False}
@@ -686,23 +730,32 @@ def register_task(exe_path=None):
         return {"ok": False, "how": "missing_files", "error": "DriftAutoPatch.exe or pythonw not found"}
     user = "%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", ""))
     xml_path = os.path.join(WORK, "drift-autopatch-task.xml")
+    xml_args = ["/Create", "/TN", AGENT_TASK, "/XML", xml_path, "/F"]
     registered = False
     try:
         os.makedirs(WORK, exist_ok=True)
         with open(xml_path, "w", encoding="utf-16") as f:
             f.write(_task_xml(AGENT_TASK, cmd["command"], cmd["arguments"], user))
-        r = _schtasks(["/Create", "/TN", AGENT_TASK, "/XML", xml_path, "/F"])
-        registered = bool(r is not None and getattr(r, "returncode", 1) == 0)
+        for attempt in range(2):
+            r = _schtasks(xml_args)
+            if r is not None and getattr(r, "returncode", 1) == 0:
+                registered = True
+                break
+            log("task XML register failed (attempt %d)" % (attempt + 1))
     except Exception as e:
         log("task register error: %s" % e)
     if not registered:
-        r = _schtasks(["/Create", "/TN", AGENT_TASK, "/TR", '"%s" %s' % (cmd["command"], cmd["arguments"]), "/SC", "ONLOGON", "/RL", "LIMITED", "/F"])
+        r = _schtasks(_task_fallback_args(cmd))
         registered = bool(r is not None and getattr(r, "returncode", 1) == 0)
+        if not registered:
+            log("task fallback register failed")
     how = "none"
     if registered:
         how = "task"
     elif run_key_set(cmd["run_value"]):
         how = "run_key"
+    _AGENT_CACHE["task"] = 0.0
+    _AGENT_CACHE["task_info"] = None
     started = start_watcher_process(exe_path)
     return {"ok": registered or how == "run_key", "how": how, "started": bool(started)}
 
@@ -963,60 +1016,105 @@ def _agent_running(name):
 
 def _agent_task_exe(action):
     a = (action or "").strip()
+    if not a:
+        return ""
     if a.startswith('"'):
         j = a.find('"', 1)
         if j > 1:
             return a[1:j]
-    p = a.split(" ")[0] if a else ""
-    return p if p.lower().endswith(".exe") else ""
+    m = re.search(r"\.exe", a, re.I)
+    if not m:
+        return ""
+    return a[:m.end()].strip().strip('"').strip()
+
+
+def _agent_task_not_found(r):
+    text = ""
+    for name in ("stderr", "stdout"):
+        v = getattr(r, name, None)
+        if isinstance(v, bytes):
+            v = v.decode("utf-8", "ignore")
+        if v:
+            text += " " + str(v)
+    text = text.lower()
+    return any(x in text for x in (
+        "cannot find the file specified",
+        "no puede encontrar el archivo especificado",
+        "does not exist",
+        "no existe",
+        "not found",
+        "no se encuentra",
+    ))
 
 
 def _agent_task_info(force=False):
     if SYSTEM_DISABLED:
         return {"exists": True, "enabled": True, "action": "", "exe": ""}
     now = time.time()
-    if not force and _AGENT_CACHE["task_info"] is not None and now - _AGENT_CACHE["task"] < 60:
+    if not force and _AGENT_CACHE["task"] and now - _AGENT_CACHE["task"] < 60:
         return _AGENT_CACHE["task_info"]
     info = None
-    try:
-        import csv
-        import io
-        r = subprocess.run(["schtasks", "/Query", "/TN", AGENT_TASK, "/FO", "CSV", "/V"], capture_output=True, text=True, creationflags=NO_WINDOW, timeout=30)
-        out = (r.stdout or "").strip()
-        if r.returncode == 0 and out:
-            act = ""
-            enabled = True
-            try:
-                rows = list(csv.reader(io.StringIO(out)))
-                if len(rows) >= 2:
-                    d = dict(zip(rows[0], rows[1]))
-                    for key in ("Task To Run", "Tarea que se ejecutar\u00e1", "Tarea que se ejecutara"):
-                        if d.get(key):
-                            act = d[key]
-                            break
-                    if not act:
-                        for v in d.values():
-                            lv = v.lower()
-                            if ":\\" in lv and (lv.endswith(".exe") or ".exe " in lv):
-                                act = v
+    r = None
+    for attempt in range(2):
+        try:
+            r = subprocess.run(["schtasks", "/Query", "/TN", AGENT_TASK, "/FO", "CSV", "/V"], capture_output=True, text=True, creationflags=NO_WINDOW, timeout=30)
+            break
+        except Exception:
+            r = None
+    if r is not None:
+        try:
+            import csv
+            import io
+            out = (r.stdout or "").strip()
+            if r.returncode == 0 and out:
+                act = ""
+                enabled = True
+                schedule_type = ""
+                repeat_every = ""
+                repeat_missing = False
+                try:
+                    rows = list(csv.reader(io.StringIO(out)))
+                    if len(rows) >= 2:
+                        d = dict(zip(rows[0], rows[1]))
+                        for key in ("Task To Run", "Tarea que se ejecutar\u00e1", "Tarea que se ejecutara"):
+                            if d.get(key):
+                                act = d[key]
                                 break
-                    for k, v in d.items():
-                        kl = k.lower().strip()
-                        lv = (v or "").lower().strip()
-                        if kl in ("status", "estado") or "scheduled task state" in kl or "estado de la tarea" in kl:
-                            if lv.startswith("disabled") or lv.startswith("deshabilitad"):
-                                enabled = False
-            except Exception:
-                pass
-            if not act:
-                m = re.search(r'([A-Za-z]:\\[^",]*?\.exe)', out)
-                if m:
-                    act = m.group(1)
-            info = {"exists": True, "enabled": enabled, "action": act, "exe": _agent_task_exe(act)}
-        else:
-            info = {"exists": False, "enabled": False, "action": "", "exe": ""}
-    except Exception:
-        info = None
+                        if not act:
+                            for v in d.values():
+                                lv = v.lower()
+                                if ":\\" in lv and (lv.endswith(".exe") or ".exe " in lv):
+                                    act = v
+                                    break
+                        repeat_val = None
+                        for k, v in d.items():
+                            kl = k.lower().strip()
+                            lv = (v or "").lower().strip()
+                            if kl in ("status", "estado") or "scheduled task state" in kl or "estado de la tarea" in kl:
+                                if lv.startswith("disabled") or lv.startswith("deshabilitad"):
+                                    enabled = False
+                            if "schedule type" in kl or "tipo de programaci" in kl:
+                                schedule_type = (v or "").strip()
+                            if kl == "repeat: every" or ("repeat" in kl and "every" in kl) or ("repetir" in kl and "cada" in kl):
+                                repeat_val = (v or "").strip()
+                        if repeat_val is not None:
+                            repeat_every = repeat_val
+                            rv = repeat_val.lower()
+                            repeat_missing = rv in ("", "n/a", "none", "-") or rv.startswith("disabled") or rv.startswith("deshabilitad")
+                except Exception:
+                    pass
+                if not act:
+                    m = re.search(r'([A-Za-z]:\\[^",]*?\.exe)', out)
+                    if m:
+                        act = m.group(1)
+                info = {"exists": True, "enabled": enabled, "action": act, "exe": _agent_task_exe(act),
+                        "schedule_type": schedule_type, "repeat_every": repeat_every, "repeat_missing": repeat_missing}
+            elif _agent_task_not_found(r):
+                info = {"exists": False, "enabled": False, "action": "", "exe": ""}
+            else:
+                info = None
+        except Exception:
+            info = None
     _AGENT_CACHE["task"] = now
     _AGENT_CACHE["task_info"] = info
     return info
@@ -1028,18 +1126,40 @@ def _agent_task_state(tinfo):
     rk_ok = bool(rk) and ("driftautopatch" in rk.lower() or "drift-autopatch.vbs" in rk.lower() or "drift_autopatch.py" in rk.lower())
     if tinfo is not None:
         wrong_exe = bool(tinfo.get("exe")) and os.path.isfile(own_exe) and os.path.normcase(tinfo["exe"]) != os.path.normcase(own_exe)
-        broken = (not tinfo.get("exists")) or (not tinfo.get("enabled")) or (bool(tinfo.get("exe")) and not os.path.isfile(tinfo["exe"])) or wrong_exe
+        no_repeat = bool(tinfo.get("repeat_missing"))
+        broken = (not tinfo.get("exists")) or (not tinfo.get("enabled")) or (bool(tinfo.get("exe")) and not os.path.isfile(tinfo["exe"])) or wrong_exe or no_repeat
         if not broken:
             return False, "ok"
         if not tinfo.get("exists"):
             return (False, "run_key") if rk_ok else (True, "missing")
         if not tinfo.get("enabled"):
             return True, "disabled"
+        if no_repeat:
+            return True, "no_repeat"
         return True, "bad_exe"
-    return (not rk_ok), ("missing" if not rk_ok else "ok")
+    return False, "unknown"
 
 
 def _mei_in_use(p):
+    """True when the folder is in use by a running app: locked folder or open/mapped files."""
+    lock = p + ".locktest"
+    try:
+        if os.path.exists(lock):
+            shutil.rmtree(lock, ignore_errors=True)
+    except Exception:
+        pass
+    try:
+        os.rename(p, lock)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    except Exception:
+        return False
+    try:
+        os.rename(lock, p)
+    except Exception:
+        return True
     try:
         names = os.listdir(p)
     except Exception:
@@ -1051,21 +1171,28 @@ def _mei_in_use(p):
         k32.CreateFileW.restype = ctypes.c_void_p
         k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
         k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        files = []
         for n in names[:80]:
             fp = os.path.join(p, n)
             try:
-                if not os.path.isfile(fp):
-                    continue
+                if os.path.isfile(fp):
+                    files.append(fp)
+                elif os.path.isdir(fp):
+                    for dn, _sn, fn in os.walk(fp):
+                        for x in fn[:40]:
+                            files.append(os.path.join(dn, x))
             except Exception:
                 continue
-            h = k32.CreateFileW(fp, 0x00010000, 0, None, 3, 0x02000000, None)
-            if h in (None, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
-                if k32.GetLastError() in (5, 32, 33):
-                    return True
-            else:
-                k32.CloseHandle(h)
+        for fp in files[:200]:
+            for access in (0x40000000, 0x00010000):
+                h = k32.CreateFileW(fp, access, 0, None, 3, 0x02000000, None)
+                if h in (None, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFF):
+                    if k32.GetLastError() in (32, 33):
+                        return True
+                else:
+                    k32.CloseHandle(h)
     except Exception:
-        return False
+        pass
     return False
 
 
@@ -1340,16 +1467,40 @@ def _agent_fix_task(obs):
 def _agent_fix_mei(obs):
     mei = obs.get("mei") or []
     removed = 0
+    skipped = 0
+    left = 0
     for p in mei:
         try:
-            shutil.rmtree(p)
             if not os.path.isdir(p):
                 removed += 1
+                continue
         except Exception:
             pass
-    if not _agent_mei():
-        return {"ok": True, "detail": "removed %d leftover temp folder(s)" % removed}
-    return {"ok": False, "detail": "leftover temp folders are still there"}
+        if _mei_in_use(p):
+            skipped += 1
+            continue
+        try:
+            shutil.rmtree(p)
+        except (PermissionError, OSError):
+            pass
+        except Exception:
+            pass
+        try:
+            gone = not os.path.isdir(p)
+        except Exception:
+            gone = False
+        if gone:
+            removed += 1
+        elif _mei_in_use(p):
+            skipped += 1
+        else:
+            left += 1
+    detail = "removed %d leftover temp folder(s), %d in use (skipped)" % (removed, skipped)
+    if left:
+        log("AGENT mei cleanup: %s, %d still there" % (detail, left))
+        return {"ok": False, "detail": "leftover temp folders are still there (%d)" % left}
+    log("AGENT mei cleanup: %s" % detail)
+    return {"ok": True, "detail": detail}
 
 
 def _agent_fix_retry_update(obs):
@@ -1704,13 +1855,18 @@ def diagnose(exe_path=None, state=None):
         line("Watcher", "not running · last check %s ago" % _fmt_age(hb_age), False)
     else:
         line("Watcher", "not running · no heartbeat", False)
-    if tinfo and tinfo.get("exists") and tinfo.get("enabled"):
+    task_ok = bool(tinfo and tinfo.get("exists") and tinfo.get("enabled") and not tinfo.get("repeat_missing"))
+    if task_ok:
         line("Task", "registered (DriftAutoPatch)", True)
-    elif tinfo and tinfo.get("exists"):
+    elif tinfo is None:
+        line("Task", "unknown (schtasks did not answer)", False, warn=True)
+    elif tinfo.get("exists") and tinfo.get("enabled"):
+        line("Task", "no 2-minute repeat (DriftAutoPatch)", False)
+    elif tinfo.get("exists"):
         line("Task", "disabled (DriftAutoPatch)", False)
     else:
         line("Task", "missing (DriftAutoPatch)", False, warn=bool(rk))
-    line("Run key", "set" if rk else "not set", bool(rk or (tinfo and tinfo.get("exists") and tinfo.get("enabled"))), warn=not rk)
+    line("Run key", "set" if rk else "not set", bool(rk or task_ok), warn=not rk)
     sc = (1 if os.path.isfile(desk) else 0) + (1 if os.path.isfile(start) else 0)
     line("Shortcuts", "%d of 2 (Desktop, Start Menu)" % sc, sc == 2, warn=sc < 2)
     line("Uninstall entry", "present" if uninstall_reg_get() else "missing", bool(uninstall_reg_get()), warn=not uninstall_reg_get())
@@ -1817,6 +1973,124 @@ def handle_requests(exe_path=None, state=None):
 
 
 # ---------------------------------------------------------------------------
+# Key-gate bypass helpers (drift_keygate.py)
+# ---------------------------------------------------------------------------
+def _keygate_public_prep(prep):
+    keys = ("ok", "error", "key_dir", "key_id", "expires_at", "pins", "blobs",
+            "blob_file", "manifest", "resign", "cert", "cert_key")
+    return {k: prep.get(k) for k in keys}
+
+
+def keygate_prepare(manifest_bytes=None, resign=False, fetch=None):
+    """Create the RSA keys, 4 patch blobs, TLS cert and manifest cache in Config\\keygate."""
+    kg = _keygate()
+    if kg is None:
+        return {"ok": False, "error": "drift_keygate.py is missing"}
+    try:
+        os.makedirs(KEYGATE_DIR, exist_ok=True)
+        keys = kg.ensure_keys(KEYGATE_DIR)
+        blobs = kg.make_blobs(keys["derA"], keys["pinA"], keys["derB"], keys["pinB"])
+        kg.save_blobs(KEYGATE_BLOBS, blobs)
+        cert, cert_key = kg.ensure_self_signed_cert(KEYGATE_CERT, KEYGATE_CERT_KEY, host=kg.KEY_HOST)
+        if manifest_bytes is None:
+            if os.path.isfile(KEYGATE_MANIFEST):
+                manifest_bytes = kg.load_manifest(KEYGATE_MANIFEST)
+            else:
+                manifest_bytes = (fetch or kg.fetch_manifest)(kg.ACTIVE_RELEASE_URL)
+        kg.save_manifest(KEYGATE_MANIFEST, manifest_bytes)
+        served = kg.prepare_manifest(manifest_bytes, keys["privA"], resign=resign)
+        return {
+            "ok": True,
+            "key_dir": KEYGATE_DIR,
+            "key_id": kg.KEY_ID,
+            "expires_at": kg.EXPIRES_AT,
+            "pins": {"keyA": keys["pinA"], "keyB": keys["pinB"]},
+            "blobs": len(blobs),
+            "blob_file": KEYGATE_BLOBS,
+            "manifest": KEYGATE_MANIFEST,
+            "manifest_bytes": served,
+            "resign": bool(resign),
+            "cert": cert,
+            "cert_key": cert_key,
+            "keys": keys,
+            "blob_list": blobs,
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+
+
+def keygate_patch(pid=None, blobs=None, base=None, api=None):
+    """Patch the 4 .rdata key blobs in a running Drift.exe (in memory only)."""
+    kg = _keygate()
+    if kg is None:
+        return {"ok": False, "error": "drift_keygate.py is missing"}
+    try:
+        if blobs is None:
+            if os.path.isfile(KEYGATE_BLOBS):
+                blobs = kg.load_blobs(KEYGATE_BLOBS)
+            else:
+                prep = keygate_prepare()
+                if not prep.get("ok"):
+                    return prep
+                blobs = prep["blob_list"]
+        if pid is None:
+            pids = kg.find_process_pids("Drift.exe")
+            if not pids:
+                return {"ok": False, "error": "Drift.exe is not running"}
+            pid = pids[0]
+        res = kg.patch_process(int(pid), blobs, api=api, base=base)
+        log("keygate patch pid=%s ok=%s (%s)" % (pid, res.get("ok"), res.get("detail")))
+        return res
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+
+
+def keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None, cert=None, cert_key=None,
+                         auto_patch=True, use_tls=True, validate_hook=None):
+    """Start the local proof server. With auto_patch, patch Drift.exe on /validate."""
+    kg = _keygate()
+    if kg is None:
+        return None, {"ok": False, "error": "drift_keygate.py is missing"}
+    prep = keygate_prepare(manifest_bytes=manifest_bytes, resign=resign)
+    if not prep.get("ok"):
+        return None, prep
+    patched = {}
+
+    def hook(req):
+        if validate_hook is not None:
+            return validate_hook(req)
+        if not auto_patch:
+            return None
+        pids = kg.find_process_pids("Drift.exe")
+        out = []
+        for pid in pids:
+            if patched.get(pid):
+                continue
+            res = kg.patch_process(pid, prep["blob_list"])
+            patched[pid] = bool(res.get("ok"))
+            out.append({"pid": pid, "ok": bool(res.get("ok")), "detail": res.get("detail")})
+            log("keygate auto-patch pid=%s ok=%s (%s)" % (pid, res.get("ok"), res.get("detail")))
+        return out
+
+    try:
+        srv = kg.ProofServer(
+            priv=prep["keys"]["privA"], manifest_bytes=prep["manifest_bytes"],
+            host=host or kg.DEFAULT_HOST, port=kg.DEFAULT_PORT if port is None else int(port),
+            cert=(cert or prep["cert"]) if use_tls else None,
+            cert_key=(cert_key or prep["cert_key"]) if use_tls else None,
+            log_path=KEYGATE_LOG,
+            validate_hook=hook if (auto_patch or validate_hook is not None) else None,
+        )
+        srv.start()
+    except Exception as e:
+        return None, {"ok": False, "error": str(e)[:200]}
+    log("keygate proof server on %s:%d (resign=%s, tls=%s)" % (srv.host, srv.port, bool(resign), bool(use_tls)))
+    info = _keygate_public_prep(prep)
+    info.update({"host": srv.host, "port": srv.port, "use_tls": bool(use_tls)})
+    return srv, info
+
+
+# ---------------------------------------------------------------------------
 # Panel status + local HTTP control API (127.0.0.1:18446)
 # ---------------------------------------------------------------------------
 def panel_status(state=None):
@@ -1847,7 +2121,7 @@ def panel_status(state=None):
                     "zip_url": rel.get("zip_url") or "", "source": rel.get("source") or "", "checked_ts": state.get("release_check"),
                     "error": state.get("release_error") or "", "pending": state.get("drift_pending"), "install_error": state.get("drift_error") or ""},
         "watcher": {"running": fresh, "pid": hb.get("pid"), "heartbeat_age": hb_age, "version": hb.get("version") or ""},
-        "task": tinfo if tinfo is not None else {"exists": False, "enabled": False, "exe": ""},
+        "task": tinfo if tinfo is not None else {"exists": False, "enabled": False, "exe": "", "unknown": True},
         "run_key": run_key_get(),
         "agent": agent,
         "update": {"ok": upd.get("ok"), "error": upd.get("error") or "", "files": upd.get("files") or [], "ts": upd.get("ts"),

@@ -32,7 +32,7 @@ NO_WINDOW = 0x08000000
 TASK_NAME = "DriftAutoPatch"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DriftCrack"
-AUTOPATCH_FILES = ("drift_autopatch.py", "drift_core.py", "crack_ui.js", "DriftAutoPatch.exe")
+AUTOPATCH_FILES = ("drift_autopatch.py", "drift_core.py", "drift_keygate.py", "crack_ui.js", "DriftAutoPatch.exe")
 
 
 def resource_path(name):
@@ -141,6 +141,11 @@ def _schtasks(args):
         return subprocess.run(["schtasks"] + list(args), capture_output=True, creationflags=NO_WINDOW, timeout=60)
     except Exception:
         return None
+
+
+def _task_fallback_args(command, arguments):
+    return ["/Create", "/TN", TASK_NAME, "/TR", '"%s" %s' % (command, arguments),
+            "/SC", "MINUTE", "/MO", "2", "/RL", "LIMITED", "/F"]
 
 
 def _winreg_mod():
@@ -284,24 +289,31 @@ def setup_autopatch(base, install_dir, log=print, system=True, start=True):
         return {"ok": True, "system": False, "ap_dir": ap_dir, "files": copied, "missing": missing, "how": "skipped", "started": False}
     user = "%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", ""))
     xml_path = os.path.join(ap_dir, "drift-autopatch-task.xml")
+    xml_args = ["/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"]
     registered = False
     try:
         with open(xml_path, "w", encoding="utf-16") as f:
             f.write(_task_xml(TASK_NAME, command, arguments, user))
-        r = _schtasks(["/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"])
-        registered = bool(r is not None and getattr(r, "returncode", 1) == 0)
+        for attempt in range(2):
+            r = _schtasks(xml_args)
+            if r is not None and getattr(r, "returncode", 1) == 0:
+                registered = True
+                break
+            log("Auto-update: task XML register failed (attempt %d)" % (attempt + 1))
     except Exception as e:
         log("Auto-update: task register error: %s" % e)
     if not registered:
-        r = _schtasks(["/Create", "/TN", TASK_NAME, "/TR", '"%s" %s' % (command, arguments), "/SC", "ONLOGON", "/RL", "LIMITED", "/F"])
+        r = _schtasks(_task_fallback_args(command, arguments))
         registered = bool(r is not None and getattr(r, "returncode", 1) == 0)
+        if not registered:
+            log("Auto-update: task fallback register failed")
     how = "task" if registered else "none"
     if not registered:
         log("Auto-update: task register failed, using the Run key")
         if run_key_set(run_value):
             how = "run_key"
     if how == "task":
-        log("Auto-update: task %s registered (every 2 min + at logon)" % TASK_NAME)
+        log("Auto-update: task %s registered (every 2 min)" % TASK_NAME)
     elif how == "run_key":
         log("Auto-update: Run key %s set (starts at logon)" % TASK_NAME)
     else:
@@ -562,7 +574,7 @@ def run_gui():
     titles.pack(side="left", fill="x")
     tk.Label(titles, text="Drift", font=("Segoe UI", 20, "bold"), bg=BG, fg=FG).pack(anchor="w")
     tk.Label(titles, text="Welcome to Drift", font=("Segoe UI", 10), bg=BG, fg=MUTED).pack(anchor="w")
-    tk.Label(titles, text="Setup 0.1.0 \u00b7 clean loader, no ads, no key", font=("Segoe UI", 8), bg=BG, fg=FAINT).pack(anchor="w")
+    tk.Label(titles, text="Setup 0.1.1 \u00b7 clean loader, no ads, no key", font=("Segoe UI", 8), bg=BG, fg=FAINT).pack(anchor="w")
 
     card = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
     card.pack(fill="x", padx=22, pady=6)

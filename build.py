@@ -24,6 +24,7 @@ def build_autopatch():
     run([
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile", "--windowed",
         "--name", "DriftAutoPatch", "--paths", HERE,
+        "--hidden-import", "drift_keygate",
         "--add-data", os.path.join(HERE, "crack_ui.js") + ";.",
         "--distpath", DIST, "--workpath", BUILD, "--specpath", BUILD,
         os.path.join(HERE, "drift_autopatch.py"),
@@ -35,6 +36,7 @@ def build_setup():
     data = [
         "--add-data=%s;." % os.path.join(HERE, "drift_autopatch.py"),
         "--add-data=%s;." % os.path.join(HERE, "drift_core.py"),
+        "--add-data=%s;." % os.path.join(HERE, "drift_keygate.py"),
         "--add-data=%s;." % os.path.join(HERE, "crack_ui.js"),
         "--add-data=%s;." % ap_exe,
     ]
@@ -47,7 +49,7 @@ def build_setup():
 
 def copy_extras():
     os.makedirs(DIST, exist_ok=True)
-    for name in ("drift_core.py", "drift_autopatch.py", "crack_ui.js", "version.json", "notes_v0.1.0.md"):
+    for name in ("drift_core.py", "drift_keygate.py", "drift_autopatch.py", "crack_ui.js", "version.json", "notes_v0.1.1.md"):
         src = os.path.join(HERE, name)
         if os.path.isfile(src):
             shutil.copyfile(src, os.path.join(DIST, name))

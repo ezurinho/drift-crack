@@ -14,7 +14,7 @@ import time
 import urllib.request
 import zipfile
 
-CRACK_VERSION = "0.1.0"
+CRACK_VERSION = "0.1.1"
 DRIFT_VERSION = "1.3.68"
 RELEASE_ID = "26a48fb39990cc51de45e4f1dcd994e0"
 
