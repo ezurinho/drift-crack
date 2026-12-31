@@ -1,33 +1,33 @@
 {
-  "version": "0.1.5",
+  "version": "0.1.6",
   "files": {
     "DriftSetup.exe": {
-      "sha256": "91c4e9a48cecec4a5d1cff317c7166341be32cdacf9544fc2d6cf026c6c03d3b",
-      "size": 27105332,
+      "sha256": "9bc95776f71f79c29477a00208a562089c02f42e8f36a3711a3dafc2184778e5",
+      "size": 27113739,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/DriftSetup.exe"
     },
     "DriftAutoPatch.exe": {
-      "sha256": "bb58a360c31d2819bc84975ea5a80847647c5a9bac2dd47d2fda91f8e6a51c39",
-      "size": 14188785,
+      "sha256": "1493098b4c28d1850bbc7a321f2320e81660afb38ad555128db6a761bf71b4b5",
+      "size": 14194963,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/DriftAutoPatch.exe"
     },
     "drift_core.py": {
-      "sha256": "429ece96e4761f868887a99d86bcbaf2be17f5a9b9b0bed515aef9c375eccd84",
+      "sha256": "70232f2fe1aae4f98bbd4a7bc98179f2a584f5c5613bf8faee26cfd59ab65971",
       "size": 20477,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/drift_core.py"
     },
     "drift_keygate.py": {
-      "sha256": "10fe1c1430342a4984678a8f1245f443ed7ab2563f0e5be7dd3ab92e3f95f6a0",
-      "size": 57942,
+      "sha256": "e837d504eb557e4a0b6138a208d67d0178fedbbe5fe6e097864963792d6835eb",
+      "size": 65224,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/drift_keygate.py"
     },
     "drift_autopatch.py": {
-      "sha256": "58bce0e1c799c83f8454b13d7960c051d5e4e3332df12fdcdcbba771cff6c90c",
+      "sha256": "93d51e9e59c8c9a1365fcd75e0a78d7f5b8e6dbf076191836f573a7d16dd2cc6",
       "size": 113836,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/drift_autopatch.py"
     },
     "crack_ui.js": {
-      "sha256": "1163b8e69060af61ce880e7688f34896850e92f27e5ea37dbcc787ac0cd5fd69",
+      "sha256": "886de5e1ca85db86e35600c1bdb04a731f6e9b66e72f3f6791b43bee073f7c62",
       "size": 21548,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/crack_ui.js"
     }

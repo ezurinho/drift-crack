@@ -3,7 +3,7 @@
   if (window.__driftCrack) return;
   window.__driftCrack = true;
 
-  var VERSION = "0.1.5";
+  var VERSION = "0.1.6";
   var REPO = "https://github.com/ezurinho/drift-crack";
   var S = { status: null, open: false, busy: false, confirm: false, pollUntil: 0, timer: 0, out: [], pending: null, actionAt: 0 };
 

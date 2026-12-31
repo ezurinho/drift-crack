@@ -1,4 +1,4 @@
-# Drift key gate (v0.1.5)
+# Drift key gate (v0.1.6)
 
 Simple notes for the key-gate bypass code in `drift_keygate.py`.
 
@@ -97,7 +97,11 @@ After the lease Drift posts to `POST /api/v1/keys/offsets` with the same request
 
 Reply fields: `success`, `release_id`, `alg` (`AES-256-GCM`), `payload`, `nonce` (32 hex), `signature` (`sig1`), `iat`, `exp` (`now + 600`), `protocol` (3), `request_nonce`, `text_sha256`, `file_sha256`, `signature_v3` (`sig2`).
 
-The plaintext is a JSON object with the 317 offset names in `OFFSETS_NAMES` (values are JSON integers). `default_offsets_plaintext()` fills every name with 0; `KeyGateService(offsets_plaintext=...)` accepts bytes or a callable for custom values. Drift checks the JSON and then runs two more VM checks (34 and 35) before it accepts the offsets. With all values 0 the checks pass and Drift starts (probe test, 2026-12-31); the real Roblox offsets are not filled in yet.
+The plaintext is a JSON object with the 317 offset names in `OFFSETS_NAMES` (values are JSON integers). `default_offsets_plaintext()` fills every name from `REAL_OFFSETS` (v0.1.6); `KeyGateService(offsets_plaintext=...)` accepts bytes or a callable for custom values.
+
+`REAL_OFFSETS` (v0.1.6) holds values for Roblox build `version-dad5a61e875c45b3` (client 0.751.0.7511608) from the insomniacDumper 2.2.4 dump. The dumper layout matches Drift's use: for example `Instance::ChildrenStart` = 0x70 and `Instance::ChildrenEnd` = 0x8 (the end pointer lives at begin + 8), `VisualEngineToDataModel1` = 0xaf0 (`VisualEngine::FakeDataModel`), `VisualEngineToDataModel2` = 0x1f8 (`FakeDataModel::RealDataModel`), `FakeDataModel::Pointer` = 0x940f410, `TaskScheduler::Pointer` = 0x939fa88. 250 of 317 names are mapped (244 non-zero). Still 0: `VtRva_*` for classes not in the dump, `ScriptContextVm_*`, `NextGenReplicatorEnabled*`, `FFlagList/FFlagToFlag/FFlagToValue`, `DataSenderMaxBandwidthBps`, `PhysicsSender*`, `Ping`, `MouseSensitivity`, `Deleter*`, frame/inset helpers and a few others. When Roblox updates, refresh `REAL_OFFSETS` from a new dump for the new build.
+
+Drift checks the JSON and then runs two more VM checks (34 and 35) before it accepts the offsets. Both all-zero and real values pass (probe test, 2026-12-31, Drift reached `[INIT] starting watchdog`).
 
 ## Loader API (`drift_autopatch.py`)
 
@@ -167,7 +171,7 @@ It writes only when the file is missing, empty, or its text is shorter than 20 c
 - `test_keygate_blob_patch`: fake process memory patch, read-back decode check, failure paths, fake kernel32 check for `VirtualProtectEx` -> `WriteProcessMemory` -> restore -> `FlushInstructionCache`, tasklist PID parse, `_pids_toolhelp` argtypes and failure paths.
 - `test_keygate_pinlist_and_autostart`: cert SPKI pin, `patch_pinlist` slot/hex checks and read-back, `VirtualAllocEx` args, pin loop timing and stop event, `keygate_autostart` spawn args (`--base` before `--keygate-serve`) and child env, `keygate_watch` port check, `keygate_status`, `resign` manifest path.
 - `test_keygate_lease`: lease token payload and signature (`keyB`, not `keyA`), `renew_nonce` format, `/lease/issue` + `/lease/renew` routes, renew keeps id and nonce, error paths.
-- `test_keygate_offsets`: `sig1`/`sig2` RSA check with `keyB`, AES-256-GCM key and AAD, 317-name JSON plaintext, custom values, wrong key/AAD failures, `/offsets` route and `ProofServer` wiring.
+- `test_keygate_offsets`: `sig1`/`sig2` RSA check with `keyB`, AES-256-GCM key and AAD, 317-name JSON plaintext with `REAL_OFFSETS` values, custom values, wrong key/AAD failures, `/offsets` route and `ProofServer` wiring.
 - `test_keygate_loader_integration`: `keygate_prepare`, `keygate_patch`, `keygate_start_server` auto-patch hook, `/offsets` through the started server, docs and packaging references.
 - `test_ensure_key_placeholder`: placeholder `key.txt` when missing or too short, valid longer key kept, `DDP1` key kept, watcher and installer paths.
 
@@ -176,6 +180,6 @@ It writes only when the file is missing, empty, or its text is shorter than 20 c
 - The watcher adds the hosts line and starts the proof server; Uninstall removes the hosts line and stops the server.
 - `/redeem` was not exercised live; the server answers `{"success":true,"error":false}` and the next `/validate` is dynamic.
 - The periodic `/validate` heartbeat was not seen live; the server is dynamic per request, so it should answer it.
-- The lease and offsets replies were verified live with a probe on 2026-12-31 (Drift passed programs 25, 30-35 and reached `starting watchdog`). The offsets values are all 0 for now; real Roblox offsets still need to be added to `default_offsets_plaintext`.
+- The lease and offsets replies were verified live with a probe on 2026-12-31 (Drift passed programs 25, 30-35 and reached `starting watchdog`). `REAL_OFFSETS` (v0.1.6) has real values for Roblox `version-dad5a61e875c45b3`; 67 names are still 0.
 - `/redeem` is still not exercised live.
 - The hosts line needs admin rights to write `C:\Windows\System32\drivers\etc\hosts`.

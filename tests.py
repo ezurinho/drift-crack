@@ -1049,7 +1049,7 @@ def test_panel_api():
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
                 assert code == 200, code
                 st = json.loads(body)
-                assert st["version"] == "0.1.5", st
+                assert st["version"] == "0.1.6", st
                 assert st["drift"]["installed"] is True and st["drift"]["version"] == "1.3.68", st["drift"]
                 assert st["release"]["version"] == "1.3.68" and st["release"]["source"] == "api", st["release"]
                 assert st["watcher"]["running"] is True and st["watcher"]["heartbeat_age"] < 30, st["watcher"]
@@ -1090,7 +1090,7 @@ def test_panel_api():
                                           headers={"X-Requested-With": "DriftCrack", "X-Drift-Token": token, "Origin": base_url})
                 assert code == 200, (code, body)
                 res = json.loads(body)
-                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.5", res
+                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.6", res
                 assert ap._settings().get("crack.diagnose_requested") == 1
                 assert ap.handle_requests(None, state) is False
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
@@ -1372,9 +1372,9 @@ def test_ui_and_repo_files():
         assert r.returncode == 0, r.stderr
 
     vj = dc.read_json(os.path.join(ROOT, "version.json"))
-    assert vj and vj.get("version") == "0.1.5", vj
-    assert ap.CRACK_VERSION == "0.1.5" and dc.CRACK_VERSION == "0.1.5", (ap.CRACK_VERSION, dc.CRACK_VERSION)
-    assert 'var VERSION = "0.1.5";' in js, "crack_ui.js version"
+    assert vj and vj.get("version") == "0.1.6", vj
+    assert ap.CRACK_VERSION == "0.1.6" and dc.CRACK_VERSION == "0.1.6", (ap.CRACK_VERSION, dc.CRACK_VERSION)
+    assert 'var VERSION = "0.1.6";' in js, "crack_ui.js version"
     files = vj.get("files", {})
     for name in ("DriftSetup.exe", "DriftAutoPatch.exe", "drift_core.py", "drift_autopatch.py", "crack_ui.js"):
         assert name in files and files[name].get("sha256") and files[name].get("url"), name
@@ -1387,7 +1387,7 @@ def test_ui_and_repo_files():
     src = open(os.path.join(INSTALLER_DIR, "DriftSetup.py"), encoding="utf-8").read()
     for flag in ("--silent", "--repair", "--dir", "--test"):
         assert flag in src, flag
-    assert "Setup 0.1.5" in src, "DriftSetup.py version"
+    assert "Setup 0.1.6" in src, "DriftSetup.py version"
 
 
 def test_misc_helpers():
@@ -1724,7 +1724,9 @@ def test_keygate_offsets():
         assert resp["text_sha256"] == req["text_sha256"] and resp["file_sha256"] == req["file_sha256"]
         assert kg.b64d(resp["payload"])[:12] == bytes(range(12))
         obj = _verify_offsets_reply(resp, keys["derB"], req, session)
-        assert all(v == 0 for v in obj.values())
+        assert obj == kg.REAL_OFFSETS and sum(1 for v in obj.values() if v) > 200
+        assert kg.OFFSETS_BUILD == "version-dad5a61e875c45b3"
+        assert kg.REAL_OFFSETS["Health"] == 0x184 and kg.REAL_OFFSETS["ViewportSize"] == 0x2c4
 
         # custom plaintext values survive the round trip
         custom = json.dumps({n: i + 1 for i, n in enumerate(kg.OFFSETS_NAMES)}, separators=(",", ":")).encode()
@@ -1755,7 +1757,8 @@ def test_keygate_offsets():
             resp["signature"], "f" * 64, resp["nonce"])
         assert kg.offsets_aad("r", "h", "n") == b"r|h|n"
         mixed = json.loads(kg.default_offsets_plaintext({"AbsolutePosition": 5}).decode())
-        assert mixed["AbsolutePosition"] == 5 and mixed["Camera"] == 0 and len(mixed) == 317
+        assert mixed["AbsolutePosition"] == 5 and mixed["Camera"] == kg.REAL_OFFSETS["Camera"] and len(mixed) == 317
+        assert len(set(kg.REAL_OFFSETS) - set(kg.OFFSETS_NAMES)) == 0
 
         # service route: needs priv_b, uses last session token, logs info
         svc_nob = kg.KeyGateService(keys["privA"], raw, clock=lambda: now)
@@ -2414,7 +2417,7 @@ def test_keygate_loader_integration():
         # docs + packaging references
         readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in readme and "Key gate" in readme
-        notes = open(os.path.join(ROOT, "notes_v0.1.5.md"), encoding="utf-8").read()
+        notes = open(os.path.join(ROOT, "notes_v0.1.6.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in notes
         assert os.path.isfile(os.path.join(ROOT, "KEYGATE.md"))
         build_src = open(os.path.join(ROOT, "build.py"), encoding="utf-8").read()
