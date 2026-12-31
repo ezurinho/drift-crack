@@ -2234,6 +2234,46 @@ def keygate_patch(pid=None, blobs=None, base=None, api=None):
         return {"ok": False, "error": str(e)[:200]}
 
 
+PINLIST_SETTLE = 15.0
+PINLIST_RETRY = 0.5
+PINLIST_MAX_TRIES = 120
+
+
+def _pinlist_step(done, pid, pin, kg, now, logfn=None):
+    """Check one Drift.exe pid. Keeps re-patching until our pin is stable for PINLIST_SETTLE seconds."""
+    st = done.get(pid)
+    if st is None:
+        done[pid] = {"t": now, "ok": False, "tries": 0, "last": now, "patched": None, "stable": None}
+        return False
+    if st["ok"] or st["tries"] >= PINLIST_MAX_TRIES:
+        return bool(st["ok"])
+    if now - st["t"] < 0.55 or now - st["last"] < PINLIST_RETRY:
+        return False
+    st["last"] = now
+    st["tries"] += 1
+    res = kg.patch_pinlist(pid, pin)
+    old = res.get("old")
+    if res.get("ok"):
+        if st["patched"] is None:
+            st["patched"] = now
+            if logfn:
+                logfn("keygate pinlist pid=%s ok=True old=%s" % (pid, str(old)[:16]))
+        elif old != pin:
+            if logfn:
+                logfn("keygate pinlist pid=%s re-patched old=%s" % (pid, str(old)[:16]))
+        if old == pin:
+            if st["stable"] is None:
+                st["stable"] = now
+            elif now - st["stable"] >= PINLIST_SETTLE:
+                st["ok"] = True
+        else:
+            st["stable"] = None
+    elif st["tries"] in (1, 15, 40, 70, 110):
+        if logfn:
+            logfn("keygate pinlist pid=%s ok=False detail=%s" % (pid, res.get("detail")))
+    return bool(st["ok"])
+
+
 def _keygate_pinlist_loop(cert_path, stop_event=None):
     """Put our server cert SPKI pin into Drift.exe's cert-pin slot right after it starts."""
     kg = _keygate()
@@ -2248,20 +2288,9 @@ def _keygate_pinlist_loop(cert_path, stop_event=None):
     while stop_event is None or not stop_event.is_set():
         try:
             pids = kg.find_process_pids("Drift.exe")
+            now = time.time()
             for pid in pids:
-                st = done.get(pid)
-                if st is None:
-                    done[pid] = {"t": time.time(), "ok": False, "tries": 0}
-                    continue
-                if st["ok"] or st["tries"] >= 60 or time.time() - st["t"] < 0.55:
-                    continue
-                st["tries"] += 1
-                res = kg.patch_pinlist(pid, pin)
-                if res.get("ok"):
-                    st["ok"] = True
-                    log("keygate pinlist pid=%s ok=True old=%s" % (pid, str(res.get("old"))[:16]))
-                elif st["tries"] in (1, 15, 40):
-                    log("keygate pinlist pid=%s ok=False detail=%s" % (pid, res.get("detail")))
+                _pinlist_step(done, pid, pin, kg, now, log)
             for pid in list(done):
                 if pid not in pids:
                     done.pop(pid, None)

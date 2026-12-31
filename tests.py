@@ -2462,6 +2462,49 @@ def test_custom_dir_base_everywhere():
         assert "--base" in vbs and custom in vbs, vbs
 
 
+def test_pinlist_repatch_until_stable():
+    pin = "ab" * 32
+    real = "08b3a6335fce5ef4" * 4
+
+    class FakeKG:
+        def __init__(self, results):
+            self.results = list(results)
+            self.calls = []
+
+        def patch_pinlist(self, pid, p):
+            self.calls.append((pid, p))
+            return self.results.pop(0) if self.results else {"ok": True, "old": p, "detail": "ok"}
+
+    done = {}
+    logs = []
+    kg1 = FakeKG([
+        {"ok": True, "old": None, "detail": "ok"},
+        {"ok": True, "old": real, "detail": "ok"},
+        {"ok": True, "old": pin, "detail": "ok"},
+    ])
+    assert ap._pinlist_step(done, 77, pin, kg1, 100.0, logs.append) is False
+    assert kg1.calls == []
+    assert ap._pinlist_step(done, 77, pin, kg1, 100.6, logs.append) is False
+    assert len(kg1.calls) == 1 and any("ok=True old=None" in x for x in logs), (kg1.calls, logs)
+    assert ap._pinlist_step(done, 77, pin, kg1, 101.2, logs.append) is False
+    assert len(kg1.calls) == 2 and any("re-patched" in x for x in logs), (kg1.calls, logs)
+    assert ap._pinlist_step(done, 77, pin, kg1, 101.8, logs.append) is False
+    assert len(kg1.calls) == 3 and done[77]["stable"] == 101.8, done[77]
+    assert ap._pinlist_step(done, 77, pin, kg1, 115.0, logs.append) is False
+    assert len(kg1.calls) == 4, kg1.calls
+    assert ap._pinlist_step(done, 77, pin, kg1, 117.0, logs.append) is True
+    assert done[77]["ok"] is True, done[77]
+
+    done2 = {}
+    kg2 = FakeKG([{"ok": False, "detail": "OpenProcess err 5"}] * 130)
+    now = 0.0
+    for _ in range(200):
+        ap._pinlist_step(done2, 88, pin, kg2, now, lambda m: None)
+        now += 0.6
+    assert len(kg2.calls) == ap.PINLIST_MAX_TRIES, len(kg2.calls)
+    assert done2[88]["ok"] is False, done2[88]
+
+
 def test_self_delete():
     with sandbox() as sb:
         fake_exe = os.path.join(sb.work, "DriftAutoPatch.exe")
@@ -2599,6 +2642,7 @@ TESTS = [
     test_watcher_honors_uninstall_requested,
     test_hosts_file_safe,
     test_custom_dir_base_everywhere,
+    test_pinlist_repatch_until_stable,
     test_self_delete,
     test_test_dir_guard,
     test_uninstall_drift_running,

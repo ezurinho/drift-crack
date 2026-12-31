@@ -38,7 +38,7 @@ decode: out[i] = ((src[i] - 7*i - subc) & 0xff) ^ ((prev + 0x3b*i + addc) & 0xff
 
 The client checks the TLS cert SPKI against a 10-entry pin list at `.data` `0xB30730` (`PIN_ARRAY_RVA`). Each slot is an 8-byte pointer to a 64-char lowercase hex sha256 string. The watcher patches slot 9 (`PIN_SLOT`) with the sha256 of our `server.crt` SPKI. It waits about 0.55 s after `Drift.exe` starts, then calls `patch_pinlist(pid, pin)`.
 
-`patch_pinlist(pid, pin_hex, slot=9, api=None, base=None)` checks that the slot is an int in 0..9 and that `pin_hex` is 64 lowercase hex chars. It reads the old pointer and string, allocates 0x100 bytes in `Drift.exe` with `VirtualAllocEx`, writes the pin string, writes the slot pointer, reads the pointer and the pin string back, and reports `ok` only when both match. `Win32Memory.alloc()` wraps `VirtualAllocEx` with fixed argtypes.
+`patch_pinlist(pid, pin_hex, slot=9, api=None, base=None)` checks that the slot is an int in 0..9 and that `pin_hex` is 64 lowercase hex chars. It reads the old pointer and string, allocates 0x100 bytes in `Drift.exe` with `VirtualAllocEx`, writes the pin string, writes the slot pointer, reads the pointer and the pin string back, and reports `ok` only when both match. `Win32Memory.alloc()` wraps `VirtualAllocEx` with fixed argtypes. `_keygate_pinlist_loop()` checks the slot every 0.5 s and re-patches if Drift writes its own pin during a slow startup; it marks the pid done after our pin stays for 15 s (v0.1.3).
 
 ## Proof server
 
