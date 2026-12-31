@@ -49,7 +49,7 @@ def build_setup():
 
 def copy_extras():
     os.makedirs(DIST, exist_ok=True)
-    for name in ("drift_core.py", "drift_keygate.py", "drift_autopatch.py", "crack_ui.js", "version.json", "notes_v0.1.2.md"):
+    for name in ("drift_core.py", "drift_keygate.py", "drift_autopatch.py", "crack_ui.js", "version.json", "notes_v0.1.3.md"):
         src = os.path.join(HERE, name)
         if os.path.isfile(src):
             shutil.copyfile(src, os.path.join(DIST, name))

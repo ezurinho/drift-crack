@@ -538,6 +538,8 @@ def test_installer_sandbox():
             vals = fake.values
             assert any("Run" in p and n == "DriftAutoPatch" for (p, n) in vals), vals
             assert any("Uninstall\\DriftCrack" in p and n == "UninstallString" for (p, n) in vals), vals
+            un = [v for (p, n), v in vals.items() if "Uninstall\\DriftCrack" in p and n == "UninstallString"][0]
+            assert '--base "%s"' % sb.base in un and "--uninstall" in un, un
 
 
 def test_process_once():
@@ -930,6 +932,7 @@ def test_repair_and_requests():
                      _schtasks=fake_schtasks, _winreg_mod=lambda: fake, register_task=fake_register,
                      _make_shortcut=fake_make_shortcut, shortcut_paths=lambda: (desk, start),
                      _agent_task_info=lambda force=False: {"exists": True, "enabled": True, "exe": "", "action": ""},
+                     hosts_remove_keygate=lambda: True, _stop_watchers=lambda base=None: ([], []),
                      self_update=fake_self_update, agent_tick=fake_agent_tick), \
              Patched(dc, latest_release=lambda: rel1, ensure_defender_exclusion=fake_defender):
             state = ap.repair_all(None, state)
@@ -983,6 +986,7 @@ def test_repair_and_requests():
             assert ap.run_key_set(val) is True and ap.run_key_get() == val
             assert ap.uninstall_reg_set(sb.base, sb.install) is True
             assert "--uninstall" in ap.uninstall_reg_get() and "drift_autopatch.py" in ap.uninstall_reg_get()
+            assert '--base "%s"' % sb.base in ap.uninstall_reg_get(), ap.uninstall_reg_get()
             assert ap.uninstall_reg_delete() is True and ap.uninstall_reg_get() == ""
 
             # uninstall keep files: removes task, Run key, shortcuts and uninstall key
@@ -1028,6 +1032,7 @@ def test_panel_api():
                      shortcut_paths=lambda: (desk, start),
                      uninstall_reg_set=lambda base=None, install_dir=None: True,
                      uninstall_reg_delete=lambda: True, uninstall_reg_get=lambda: '"x" --uninstall',
+                     hosts_remove_keygate=lambda: True, _stop_watchers=lambda base=None: ([], []),
                      _agent_task_info=lambda force=False: {"exists": True, "enabled": True, "exe": "", "action": ""},
                      register_task=lambda exe_path=None: {"ok": True, "how": "task", "started": True}), \
              Patched(dc, latest_release=lambda: rel1, ensure_defender_exclusion=lambda folder, log=None, run=None: {"ok": True, "skipped": "already_excluded"}):
@@ -1044,7 +1049,7 @@ def test_panel_api():
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
                 assert code == 200, code
                 st = json.loads(body)
-                assert st["version"] == "0.1.2", st
+                assert st["version"] == "0.1.3", st
                 assert st["drift"]["installed"] is True and st["drift"]["version"] == "1.3.68", st["drift"]
                 assert st["release"]["version"] == "1.3.68" and st["release"]["source"] == "api", st["release"]
                 assert st["watcher"]["running"] is True and st["watcher"]["heartbeat_age"] < 30, st["watcher"]
@@ -1085,7 +1090,7 @@ def test_panel_api():
                                           headers={"X-Requested-With": "DriftCrack", "X-Drift-Token": token, "Origin": base_url})
                 assert code == 200, (code, body)
                 res = json.loads(body)
-                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.2", res
+                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.3", res
                 assert ap._settings().get("crack.diagnose_requested") == 1
                 assert ap.handle_requests(None, state) is False
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
@@ -1367,9 +1372,9 @@ def test_ui_and_repo_files():
         assert r.returncode == 0, r.stderr
 
     vj = dc.read_json(os.path.join(ROOT, "version.json"))
-    assert vj and vj.get("version") == "0.1.2", vj
-    assert ap.CRACK_VERSION == "0.1.2" and dc.CRACK_VERSION == "0.1.2", (ap.CRACK_VERSION, dc.CRACK_VERSION)
-    assert 'var VERSION = "0.1.2";' in js, "crack_ui.js version"
+    assert vj and vj.get("version") == "0.1.3", vj
+    assert ap.CRACK_VERSION == "0.1.3" and dc.CRACK_VERSION == "0.1.3", (ap.CRACK_VERSION, dc.CRACK_VERSION)
+    assert 'var VERSION = "0.1.3";' in js, "crack_ui.js version"
     files = vj.get("files", {})
     for name in ("DriftSetup.exe", "DriftAutoPatch.exe", "drift_core.py", "drift_autopatch.py", "crack_ui.js"):
         assert name in files and files[name].get("sha256") and files[name].get("url"), name
@@ -1377,12 +1382,12 @@ def test_ui_and_repo_files():
     assert hj and hj.get("drift", {}).get("exe_sha256") == dc.EXPECTED_EXE_SHA256, hj
     assert hj.get("drift", {}).get("zip_sha256") == dc.EXPECTED_ZIP_SHA256, hj
     assert os.path.isfile(os.path.join(ROOT, "README.md"))
-    assert os.path.isfile(os.path.join(ROOT, "notes_v0.1.2.md"))
+    assert os.path.isfile(os.path.join(ROOT, "notes_v0.1.3.md"))
     assert os.path.isfile(os.path.join(ROOT, ".gitignore"))
     src = open(os.path.join(INSTALLER_DIR, "DriftSetup.py"), encoding="utf-8").read()
     for flag in ("--silent", "--repair", "--dir", "--test"):
         assert flag in src, flag
-    assert "Setup 0.1.2" in src, "DriftSetup.py version"
+    assert "Setup 0.1.3" in src, "DriftSetup.py version"
 
 
 def test_misc_helpers():
@@ -2200,7 +2205,7 @@ def test_keygate_loader_integration():
         # docs + packaging references
         readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in readme and "Key gate" in readme
-        notes = open(os.path.join(ROOT, "notes_v0.1.2.md"), encoding="utf-8").read()
+        notes = open(os.path.join(ROOT, "notes_v0.1.3.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in notes
         assert os.path.isfile(os.path.join(ROOT, "KEYGATE.md"))
         build_src = open(os.path.join(ROOT, "build.py"), encoding="utf-8").read()
@@ -2211,6 +2216,351 @@ def test_keygate_loader_integration():
         vj = dc.read_json(os.path.join(ROOT, "version.json"))
         entry = vj.get("files", {}).get("drift_keygate.py")
         assert entry and entry.get("sha256") and entry.get("url"), entry
+
+
+def test_uninstall_out_of_process():
+    with sandbox() as sb:
+        custom = sb.base
+        work_exe = os.path.join(sb.work, "DriftAutoPatch.exe")
+        with open(work_exe, "wb") as f:
+            f.write(b"MZ fake")
+        with open(os.path.join(sb.install, "Drift.exe"), "wb") as f:
+            f.write(make_exe("u1"))
+        with open(os.path.join(sb.config, "drift-settings.json"), "w", encoding="utf-8") as f:
+            json.dump({"crack.uninstall_requested": 0}, f)
+        other_base = sb.path("OtherBase")
+        me = os.getpid()
+        ppid = os.getppid()
+        procs = [
+            (me, "DriftAutoPatch.exe", '"%s" --uninstall' % work_exe),
+            (ppid, "DriftAutoPatch.exe", '"%s" --uninstall' % work_exe),
+            (4101, "DriftAutoPatch.exe", '"%s" --base "%s" --exe "%s"' % (work_exe, custom, os.path.join(sb.install, "Drift.exe"))),
+            (4102, "DriftAutoPatch.exe", '"%s" --base "%s" --keygate-serve' % (work_exe, custom)),
+            (4103, "pythonw.exe", '"C:\\Py\\pythonw.exe" "%s" --base "%s" --exe "%s"' % (os.path.join(sb.work, "drift_autopatch.py"), custom, os.path.join(sb.install, "Drift.exe"))),
+            (4104, "DriftAutoPatch.exe", '"C:\\Other\\AutoPatch\\DriftAutoPatch.exe" --base "%s" --exe "%s"' % (other_base, os.path.join(other_base, "Drift", "Drift.exe"))),
+            (4105, "RocketLeague.exe", "RocketLeague.exe"),
+        ]
+        alive = {p[0]: p for p in procs}
+        killed = []
+        events = []
+
+        def fake_cmdlines():
+            return list(alive.values())
+
+        def fake_kill(pid):
+            events.append(("kill", pid))
+            if pid in (4101, 4102, 4103):
+                alive.pop(pid, None)
+                killed.append(pid)
+                return True
+            return False
+
+        def fake_schtasks(args):
+            events.append(("schtasks", list(args)))
+            return FakeProc(0)
+
+        def fake_hosts():
+            events.append("hosts_remove")
+            return True
+
+        def fake_self_delete(remove_work=True):
+            events.append(("self_delete", remove_work))
+            return True
+
+        fake = FakeWinreg()
+        common = dict(_process_cmdlines=fake_cmdlines, _kill_pid=fake_kill, _schtasks=fake_schtasks,
+                      _winreg_mod=lambda: fake, hosts_remove_keygate=fake_hosts,
+                      remove_shortcuts=lambda: 0, uninstall_reg_delete=lambda: True, run_key_delete=lambda: True,
+                      _proc_running=lambda n: False, _schedule_self_delete=fake_self_delete,
+                      log=lambda m: None)
+        with Patched(ap, **common), Patched(ap.time, sleep=lambda s: None):
+            assert ap.uninstall(keep_files=False) is True
+        assert sorted(killed) == [4101, 4102, 4103], killed
+        assert ("self_delete", True) in events, events
+        assert "hosts_remove" in events, events
+        assert any(isinstance(e, tuple) and e[0] == "schtasks" and "/Delete" in e[1] for e in events), events
+        assert not os.path.exists(sb.install) and not os.path.exists(sb.work) and not os.path.exists(sb.config)
+
+        for d in (sb.work, sb.config, sb.install):
+            os.makedirs(d, exist_ok=True)
+        with open(os.path.join(sb.install, "Drift.exe"), "wb") as f:
+            f.write(make_exe("u2"))
+        alive.clear()
+        alive.update({p[0]: p for p in procs})
+        killed.clear()
+        events.clear()
+        with Patched(ap, **common), Patched(ap.time, sleep=lambda s: None):
+            assert ap.uninstall(keep_files=True) is True
+        assert os.path.isfile(os.path.join(sb.install, "Drift.exe"))
+        assert ap._settings().get("crack.uninstall_requested") == 0
+        assert ("self_delete", False) in events, events
+        assert "hosts_remove" in events, events
+
+        called = {}
+        old_argv = ap.sys.argv
+        try:
+            ap.sys.argv = ["DriftAutoPatch.exe", "--base", custom, "--uninstall", "--keep"]
+            with Patched(ap, uninstall=lambda keep_files=False, state=None: called.update({"keep": keep_files, "base": ap.BASE_DIR}) or True):
+                ap.main()
+        finally:
+            ap.sys.argv = old_argv
+        assert called.get("keep") is True and os.path.normcase(called.get("base", "")) == os.path.normcase(custom), called
+        ap.set_base_dir(sb.base)
+
+
+def test_watcher_honors_uninstall_requested():
+    with sandbox() as sb:
+        exe = make_exe("hu1")
+        z = make_zip(sb.path("hu1.zip"), exe)
+        rel = fake_release(z, exe, version="1.3.68")
+        ap._update_settings(**{"crack.uninstall_requested": 1})
+        installs = []
+        with Patched(ap, _install_release=lambda *a, **k: installs.append(1), _proc_running=lambda n: False,
+                     _agent_running=lambda n: False, _agent_task_info=lambda force=False: None,
+                     _schtasks=lambda args: installs.append("sched") or FakeProc(0),
+                     start_watcher_process=lambda *a, **k: installs.append("start") or True,
+                     _keygate=lambda: None,
+                     hosts_ensure_keygate=lambda: installs.append("hosts") or True,
+                     _KEYGATE_SRV=None, _KEYGATE_PROC=None, log=lambda m: None), \
+             Patched(dc, ACCEPTED_DRIFT_SHAS={sha(exe): "1.3.68"}, latest_release=lambda: rel):
+            state = {"release": rel, "release_check": time.time()}
+            state = ap.process_once(None, state, force=True)
+            assert not os.path.exists(os.path.join(sb.install, "Drift.exe"))
+            state = ap.agent_tick(state, force=True)
+            assert not os.path.exists(os.path.join(sb.install, "Drift.exe"))
+            res = ap.register_task(None)
+            assert res.get("ok") is False and res.get("how") == "uninstalling", res
+            res = ap.keygate_autostart()
+            assert res.get("ok") is False and res.get("error") == "uninstalling", res
+            ap.keygate_watch()
+        assert installs == [], installs
+        called = []
+        old_argv = ap.sys.argv
+        try:
+            ap.sys.argv = ["DriftAutoPatch.exe", "--exe", os.path.join(sb.install, "Drift.exe")]
+            with Patched(ap, start_panel_server=lambda *a, **k: called.append("panel"), process_once=lambda *a, **k: called.append("once"),
+                         log=lambda m: None):
+                ap.main()
+        finally:
+            ap.sys.argv = old_argv
+        assert called == [], called
+
+
+def test_hosts_file_safe():
+    with sandbox() as sb:
+        hosts = sb.path("hosts")
+        with Patched(ap, HOSTS_FILE=hosts, log=lambda m: None):
+            raw = b"# caf\xe9 comment\r\n127.0.0.1 localhost\r\n"
+            with open(hosts, "wb") as f:
+                f.write(raw)
+            with Patched(ap, SYSTEM_DISABLED=True):
+                assert ap.hosts_ensure_keygate() is True
+                assert ap.hosts_remove_keygate() is True
+            assert open(hosts, "rb").read() == raw
+            assert ap.hosts_ensure_keygate() is True
+            data = open(hosts, "rb").read()
+            assert b"# caf\xe9 comment" in data, data
+            lines = data.decode("utf-8", "surrogateescape").splitlines()
+            assert lines[-1] == ap.KEYGATE_HOSTS_LINE, lines
+            assert data.count(b"DRIFT-CRACK-KEYGATE") == 1
+            assert ap.hosts_ensure_keygate() is True
+            assert open(hosts, "rb").read() == data
+            other = "127.0.0.2 key.kfcclient.com # DRIFT-KEYTEST"
+            with open(hosts, "wb") as f:
+                f.write((other + "\r\n127.0.0.1 localhost\r\n").encode())
+            assert ap.hosts_ensure_keygate() is True
+            lines = open(hosts, encoding="utf-8").read().splitlines()
+            assert other in lines and ap.KEYGATE_HOSTS_LINE in lines, lines
+            assert ap.hosts_remove_keygate() is True
+            lines = open(hosts, encoding="utf-8").read().splitlines()
+            assert other in lines and ap.KEYGATE_HOSTS_LINE not in lines, lines
+            assert ap.hosts_remove_keygate() is True
+            assert not os.path.exists(hosts + ".drift.tmp")
+            with open(hosts, "wb") as f:
+                f.write(b"127.0.0.1 localhost\r\n")
+
+            def bad_replace(a, b):
+                raise OSError("replace failed")
+
+            with Patched(ap.os, replace=bad_replace):
+                assert ap.hosts_ensure_keygate() is False
+            assert open(hosts, "rb").read() == b"127.0.0.1 localhost\r\n"
+            assert not os.path.exists(hosts + ".drift.tmp")
+
+
+def test_custom_dir_base_everywhere():
+    with sandbox() as sb:
+        custom = sb.path("Custom Base")
+        work = os.path.join(custom, "AutoPatch")
+        install = os.path.join(custom, "Drift")
+        os.makedirs(work, exist_ok=True)
+        os.makedirs(install, exist_ok=True)
+        frozen = os.path.join(work, "DriftAutoPatch.exe")
+        with open(frozen, "wb") as f:
+            f.write(b"MZ fake")
+        exe = os.path.join(install, "Drift.exe")
+        cmd = ap._autopatch_command(exe, base=custom)
+        assert cmd and cmd["frozen"] is True, cmd
+        assert '--base "%s"' % custom in cmd["arguments"] and '--exe "%s"' % exe in cmd["arguments"], cmd
+        assert '--base "%s"' % custom in cmd["run_value"], cmd
+        assert cmd["start"][:3] == [frozen, "--base", custom], cmd["start"]
+        assert ap._agent_task_exe(cmd["run_value"]) == frozen
+        fb = ap._task_fallback_args(cmd)
+        assert any('--base "%s"' % custom in x for x in fb), fb
+        uninst = ap._uninstall_cmd(custom)
+        assert uninst.startswith('"%s"' % frozen) and '--base "%s"' % custom in uninst and "--uninstall" in uninst, uninst
+        os.remove(frozen)
+        with open(os.path.join(work, "drift_autopatch.py"), "w", encoding="utf-8") as f:
+            f.write("# fake\n")
+        with Patched(ap, find_pythonw=lambda: sys.executable):
+            cmd_s = ap._autopatch_command(exe, base=custom)
+        assert cmd_s and cmd_s["frozen"] is False, cmd_s
+        assert cmd_s["start"][2:5] == ["--base", custom, "--exe"], cmd_s["start"]
+        uninst_s = ap._uninstall_cmd(custom)
+        assert "drift_autopatch.py" in uninst_s and '--base "%s"' % custom in uninst_s, uninst_s
+        popens = []
+
+        class FakeP:
+            pass
+
+        with Patched(ap.subprocess, Popen=lambda cmd, **kw: popens.append((cmd, kw)) or FakeP()):
+            ap.restart_watcher(exe)
+        assert popens and "--base" in popens[0][0] and ap.BASE_DIR in popens[0][0], popens
+        with open(frozen, "wb") as f:
+            f.write(b"MZ fake")
+        fake = FakeWinreg()
+        with Patched(setup, _winreg_mod=lambda: fake):
+            assert setup.uninstall_reg_set(custom, install) is True
+        un = fake.values[(setup.UNINSTALL_KEY, "UninstallString")]
+        assert un.startswith('"%s"' % frozen) and '--base "%s"' % custom in un and "--uninstall" in un, un
+
+        def fake_schtasks(args):
+            return FakeProc(0)
+
+        with Patched(setup, _schtasks=fake_schtasks, run_key_set=lambda v: False):
+            res = setup.setup_autopatch(custom, install, log=lambda m: None, system=True, start=False)
+        assert res["ok"] is True and res["how"] == "task", res
+        xml = open(os.path.join(work, "drift-autopatch-task.xml"), encoding="utf-16").read()
+        assert "--base" in xml and custom.replace("&", "&amp;") in xml and "--exe" in xml, xml
+        os.remove(frozen)
+        with Patched(setup, find_pythonw=lambda: sys.executable, _schtasks=fake_schtasks, run_key_set=lambda v: False):
+            res2 = setup.setup_autopatch(custom, install, log=lambda m: None, system=True, start=False)
+        assert res2["ok"] is True, res2
+        vbs = open(os.path.join(work, "drift-autopatch.vbs"), encoding="utf-8").read()
+        assert "--base" in vbs and custom in vbs, vbs
+
+
+def test_self_delete():
+    with sandbox() as sb:
+        fake_exe = os.path.join(sb.work, "DriftAutoPatch.exe")
+        with open(fake_exe, "wb") as f:
+            f.write(b"MZ fake")
+        popens = []
+
+        class FakeP:
+            pass
+
+        def fake_popen(cmd, **kw):
+            popens.append((cmd, kw))
+            return FakeP()
+
+        with Patched(ap, _frozen_exe=lambda: fake_exe), Patched(ap.subprocess, Popen=fake_popen):
+            assert ap._schedule_self_delete(remove_work=True) is True
+        cmd, kw = popens[-1]
+        assert cmd[0].lower().startswith("powershell") and "-WindowStyle" in cmd and "Hidden" in cmd, cmd
+        assert kw.get("creationflags") == ap.NO_WINDOW, kw
+        ps = cmd[-1]
+        assert sb.work.replace("'", "''") in ps and sb.base.replace("'", "''") in ps, ps
+        assert "Start-Sleep" in ps
+        popens.clear()
+        with Patched(ap, _frozen_exe=lambda: fake_exe), Patched(ap.subprocess, Popen=fake_popen):
+            assert ap._schedule_self_delete(remove_work=False) is True
+        ps2 = popens[-1][0][-1]
+        assert fake_exe.replace("'", "''") in ps2 and "Get-ChildItem" not in ps2, ps2
+        popens.clear()
+        with Patched(ap, _frozen_exe=lambda: ""), Patched(ap.subprocess, Popen=fake_popen):
+            assert ap._schedule_self_delete() is False
+        assert popens == []
+        with Patched(ap, _frozen_exe=lambda: sb.path("Other", "DriftAutoPatch.exe")), Patched(ap.subprocess, Popen=fake_popen):
+            assert ap._schedule_self_delete() is False
+        assert popens == []
+        reboots = []
+
+        def bad_popen(cmd, **kw):
+            raise OSError("no powershell")
+
+        with Patched(ap, _frozen_exe=lambda: fake_exe, _movefile_reboot=lambda p: reboots.append(p) or True), \
+             Patched(ap.subprocess, Popen=bad_popen):
+            assert ap._schedule_self_delete(remove_work=True) is False
+        assert reboots == [fake_exe], reboots
+        popens.clear()
+        with Patched(ap, _frozen_exe=lambda: fake_exe, SYSTEM_DISABLED=True), Patched(ap.subprocess, Popen=fake_popen):
+            assert ap._schedule_self_delete() is False
+        assert popens == []
+
+
+def test_test_dir_guard():
+    with sandbox() as sb:
+        empty = sb.path("empty_test_dir")
+        os.makedirs(empty)
+        assert setup._safe_test_dir(empty) == os.path.abspath(empty)
+        nonempty = sb.path("important_folder")
+        os.makedirs(nonempty)
+        keep_file = os.path.join(nonempty, "notes.txt")
+        with open(keep_file, "w", encoding="utf-8") as f:
+            f.write("keep me")
+        try:
+            setup._safe_test_dir(nonempty)
+            raise AssertionError("non-empty folder must be refused")
+        except SystemExit as e:
+            assert "refusing" in str(e), e
+        try:
+            setup.run_test(nonempty)
+            raise AssertionError("run_test must refuse a non-empty folder")
+        except SystemExit:
+            pass
+        assert open(keep_file, encoding="utf-8").read() == "keep me"
+        try:
+            setup._safe_test_dir(setup.DEFAULT_BASE)
+            raise AssertionError("default base must be refused")
+        except SystemExit:
+            pass
+        marked = sb.path("marked_test_dir")
+        os.makedirs(os.path.join(marked, "_test"))
+        with open(os.path.join(marked, "_test", "result.json"), "w", encoding="utf-8") as f:
+            f.write("{}")
+        assert setup._safe_test_dir(marked) == os.path.abspath(marked)
+        marked2 = sb.path("marked_test_dir2")
+        os.makedirs(marked2)
+        with open(os.path.join(marked2, ".drift-test"), "w", encoding="utf-8") as f:
+            f.write("1")
+        assert setup._safe_test_dir(marked2) == os.path.abspath(marked2)
+        exe = make_exe("flag1")
+        z = make_zip(sb.path("flag1.zip"), exe)
+        rel = fake_release(z, exe, version="1.3.68")
+        dc.write_json_atomic(os.path.join(sb.config, "drift-settings.json"), {"crack.uninstall_requested": 1, "crack.auto_update": True})
+        res = setup.install(base=sb.base, log=lambda m: None, system=False, zip_path=z, release=rel)
+        assert res["ok"] is True, res
+        stg = dc.read_json(os.path.join(sb.config, "drift-settings.json"))
+        assert stg.get("crack.uninstall_requested") == 0 and stg.get("crack.auto_update") is True, stg
+
+
+def test_uninstall_drift_running():
+    with sandbox() as sb:
+        with open(os.path.join(sb.install, "Drift.exe"), "wb") as f:
+            f.write(make_exe("run1"))
+        os.makedirs(os.path.join(sb.base, "Cache"), exist_ok=True)
+        with open(os.path.join(sb.work, "x.txt"), "w", encoding="utf-8") as f:
+            f.write("x")
+        sched = []
+        with Patched(ap, _proc_running=lambda n: n.lower() == "drift.exe", _stop_watchers=lambda base=None: ([], []),
+                     _schtasks=lambda args: sched.append(list(args)) or FakeProc(0), run_key_delete=lambda: True,
+                     hosts_remove_keygate=lambda: True, remove_shortcuts=lambda: 0, uninstall_reg_delete=lambda: True,
+                     _schedule_self_delete=lambda remove_work=True: True, log=lambda m: None):
+            assert ap.uninstall(keep_files=False) is True
+        assert os.path.isfile(os.path.join(sb.install, "Drift.exe"))
+        assert not os.path.exists(sb.work) and not os.path.exists(sb.config), os.listdir(sb.base)
+        assert any("/Delete" in a for a in sched), sched
 
 
 TESTS = [
@@ -2233,6 +2583,13 @@ TESTS = [
     test_keygate_blob_patch,
     test_keygate_pinlist_and_autostart,
     test_keygate_loader_integration,
+    test_uninstall_out_of_process,
+    test_watcher_honors_uninstall_requested,
+    test_hosts_file_safe,
+    test_custom_dir_base_everywhere,
+    test_self_delete,
+    test_test_dir_guard,
+    test_uninstall_drift_running,
 ]
 
 

@@ -168,9 +168,9 @@ def uninstall_reg_set(base, install_dir):
         wr = _winreg_mod()
         frozen = os.path.join(base, "AutoPatch", "DriftAutoPatch.exe")
         if os.path.isfile(frozen):
-            uninst = '"%s" --uninstall' % frozen
+            uninst = '"%s" --base "%s" --uninstall' % (frozen, base)
         else:
-            uninst = '"%s" "%s" --uninstall' % (sys.executable, os.path.join(base, "AutoPatch", "drift_autopatch.py"))
+            uninst = '"%s" "%s" --base "%s" --uninstall' % (sys.executable, os.path.join(base, "AutoPatch", "drift_autopatch.py"), base)
         with wr.CreateKeyEx(wr.HKEY_CURRENT_USER, UNINSTALL_KEY, 0, wr.KEY_SET_VALUE) as k:
             wr.SetValueEx(k, "DisplayName", 0, wr.REG_SZ, "Drift Crack")
             wr.SetValueEx(k, "DisplayVersion", 0, wr.REG_SZ, CRACK_VERSION)
@@ -261,6 +261,7 @@ def copy_autopatch_files(base, log=print):
 
 
 def setup_autopatch(base, install_dir, log=print, system=True, start=True):
+    base = os.path.abspath(base)
     ap_dir, copied, missing = copy_autopatch_files(base, log)
     log("AutoPatch files: %s" % (", ".join(copied) if copied else "none"))
     if missing:
@@ -268,9 +269,10 @@ def setup_autopatch(base, install_dir, log=print, system=True, start=True):
     frozen = os.path.join(ap_dir, "DriftAutoPatch.exe")
     exe_path = os.path.join(install_dir, "Drift.exe")
     if os.path.isfile(frozen):
-        command, arguments = frozen, '--exe "%s"' % exe_path
-        run_value = '"%s" --exe "%s"' % (frozen, exe_path)
-        start_cmd = [frozen, "--exe", exe_path]
+        arguments = '--base "%s" --exe "%s"' % (base, exe_path)
+        command = frozen
+        run_value = '"%s" %s' % (frozen, arguments)
+        start_cmd = [frozen, "--base", base, "--exe", exe_path]
     else:
         pythonw = find_pythonw()
         script = os.path.join(ap_dir, "drift_autopatch.py")
@@ -280,7 +282,7 @@ def setup_autopatch(base, install_dir, log=print, system=True, start=True):
         vbs = os.path.join(ap_dir, "drift-autopatch.vbs")
         with open(vbs, "w", encoding="utf-8") as f:
             f.write('Set sh = CreateObject("WScript.Shell")\r\n')
-            f.write('sh.Run """%s"" ""%s"" "--exe" "%s"", 0, False\r\n' % (pythonw, script, exe_path))
+            f.write('sh.Run """%s"" ""%s"" "--base" "%s" "--exe" "%s"", 0, False\r\n' % (pythonw, script, base, exe_path))
         command, arguments = "wscript.exe", '//nologo "%s"' % vbs
         run_value = 'wscript.exe //nologo "%s"' % vbs
         start_cmd = ["wscript.exe", "//nologo", vbs]
@@ -420,6 +422,7 @@ def install(base=None, log=print, system=True, zip_path=None, release=None, shor
         "ts": time.time(),
     }
     dc.write_json_atomic(os.path.join(base, "Config", "drift-install.json"), info)
+    _clear_uninstall_flag(base)
     sc = None
     if shortcuts:
         if system:
@@ -456,11 +459,32 @@ def repair(base=None, log=print, system=True, zip_path=None, release=None):
                    shortcuts=True, autopatch=True, start=True, defender=True)
 
 
+def _clear_uninstall_flag(base):
+    p = os.path.join(base, "Config", "drift-settings.json")
+    data = dc.read_json(p)
+    if isinstance(data, dict) and data.get("crack.uninstall_requested"):
+        data["crack.uninstall_requested"] = 0
+        try:
+            dc.write_json_atomic(p, data)
+        except Exception:
+            pass
+
+
 def _safe_test_dir(path):
     base = os.path.abspath(path)
-    bad = [os.path.abspath(os.sep), os.path.abspath(os.environ.get("USERPROFILE", "x")), os.path.abspath(os.environ.get("LOCALAPPDATA", "x"))]
+    user_home = os.environ.get("USERPROFILE", "x")
+    local_app = os.environ.get("LOCALAPPDATA", "x")
+    bad = [os.path.abspath(os.sep), os.path.abspath(user_home), os.path.abspath(local_app),
+           os.path.abspath(DEFAULT_BASE), os.path.abspath(os.path.join(DEFAULT_BASE, "Drift")),
+           os.path.abspath(os.path.dirname(user_home)), os.path.abspath(os.environ.get("APPDATA", "x"))]
     if len(base) < 8 or base.lower() in [b.lower() for b in bad] or not os.path.dirname(base):
         raise SystemExit("refusing to use this folder for --test: " + base)
+    if os.path.isdir(base):
+        entries = os.listdir(base)
+        if entries:
+            marker = os.path.isfile(os.path.join(base, "_test", "result.json")) or os.path.isfile(os.path.join(base, ".drift-test"))
+            if not marker:
+                raise SystemExit("refusing to wipe a non-empty folder for --test: " + base)
     return base
 
 
@@ -468,7 +492,11 @@ def run_test(dir_path):
     base = _safe_test_dir(dir_path)
     if os.path.isdir(base):
         shutil.rmtree(base, ignore_errors=True)
+        if os.path.isdir(base) and os.listdir(base):
+            raise SystemExit("could not clean the test folder: " + base)
     os.makedirs(base, exist_ok=True)
+    with open(os.path.join(base, ".drift-test"), "w", encoding="utf-8") as f:
+        f.write(str(time.time()))
     lines = []
 
     def log(msg):
@@ -574,7 +602,7 @@ def run_gui():
     titles.pack(side="left", fill="x")
     tk.Label(titles, text="Drift", font=("Segoe UI", 20, "bold"), bg=BG, fg=FG).pack(anchor="w")
     tk.Label(titles, text="Welcome to Drift", font=("Segoe UI", 10), bg=BG, fg=MUTED).pack(anchor="w")
-    tk.Label(titles, text="Setup 0.1.2 \u00b7 clean loader, no ads, no key", font=("Segoe UI", 8), bg=BG, fg=FAINT).pack(anchor="w")
+    tk.Label(titles, text="Setup 0.1.3 \u00b7 clean loader, no ads, no key", font=("Segoe UI", 8), bg=BG, fg=FAINT).pack(anchor="w")
 
     card = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
     card.pack(fill="x", padx=22, pady=6)

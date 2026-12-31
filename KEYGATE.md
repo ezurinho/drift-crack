@@ -75,7 +75,7 @@ The token is `base64(payload) + "." + base64(sig)` with standard padded base64. 
 - `keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None, auto_patch=True, use_tls=True, validate_hook=None)`: starts `ProofServer` (default `127.0.0.2:443`). With `auto_patch=True` it patches `Drift.exe` when the first `/validate` arrives, before sending the reply, and starts the cert-pin loop. Returns `(server, info)`.
 - `keygate_autostart()`: starts the proof server in its own process (`--base <dir> --keygate-serve`) with a clean child env, or falls back to an in-process server. It adds the hosts line on every start path. `keygate_watch()` checks the server process and the port, kills a process that is alive but not listening, and starts a new one.
 - `keygate_status()`: reports the server state (in-process server or the separate server process when the port is open).
-- `hosts_ensure_keygate()` / `hosts_remove_keygate()`: add or remove the `127.0.0.2 key.kfcclient.com # DRIFT-CRACK-KEYGATE` hosts line (needs admin). Uninstall removes the line, stops the server and waits for the killed process.
+- `hosts_ensure_keygate()` / `hosts_remove_keygate()`: add or remove the `127.0.0.2 key.kfcclient.com # DRIFT-CRACK-KEYGATE` hosts line (needs admin). Both are skipped in sandbox mode (`SYSTEM_DISABLED`), write a temp file and replace it with `os.replace`, and keep non-UTF-8 bytes. `hosts_ensure_keygate()` only accepts our exact tagged line as present. Uninstall (v0.1.3) sets `crack.uninstall_requested`, kills the watcher and the `--keygate-serve` child for this base by pid/cmdline, stops the server, removes the line and removes the files.
 
 Direct module helpers:
 

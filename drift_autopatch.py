@@ -20,7 +20,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CRACK_VERSION = "0.1.2"
+CRACK_VERSION = "0.1.3"
 APP_NAME = "Drift Crack"
 POLL_SECONDS = 5
 RELEASE_EVERY = 600
@@ -38,6 +38,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\DriftCrack"
 NO_WINDOW = 0x08000000
 SYSTEM_DISABLED = False
+_UNINSTALLING = False
 
 
 def _base_from_env():
@@ -425,9 +426,9 @@ def _child_env():
 def restart_watcher(exe_path):
     try:
         if getattr(sys, "frozen", False):
-            cmd = [sys.executable, "--exe", exe_path]
+            cmd = [sys.executable, "--base", BASE_DIR, "--exe", exe_path]
         else:
-            cmd = [sys.executable, os.path.abspath(__file__), "--exe", exe_path]
+            cmd = [sys.executable, os.path.abspath(__file__), "--base", BASE_DIR, "--exe", exe_path]
         subprocess.Popen(cmd, creationflags=NO_WINDOW, close_fds=True, env=_child_env())
     except Exception as e:
         log("restart failed: %s" % e)
@@ -455,6 +456,15 @@ def _update_settings(**kv):
         data = _settings()
         data.update(kv)
         return _write_json(SETTINGS_FILE, data)
+    except Exception:
+        return False
+
+
+def _uninstall_pending():
+    if _UNINSTALLING:
+        return True
+    try:
+        return bool(_settings().get("crack.uninstall_requested"))
     except Exception:
         return False
 
@@ -548,7 +558,7 @@ def uninstall_reg_set(base=None, install_dir=None):
             wr.SetValueEx(k, "Publisher", 0, wr.REG_SZ, "ezurinho")
             wr.SetValueEx(k, "InstallLocation", 0, wr.REG_SZ, base)
             wr.SetValueEx(k, "DisplayIcon", 0, wr.REG_SZ, os.path.join(install_dir, "Drift.exe"))
-            wr.SetValueEx(k, "UninstallString", 0, wr.REG_SZ, _uninstall_cmd())
+            wr.SetValueEx(k, "UninstallString", 0, wr.REG_SZ, _uninstall_cmd(base))
             wr.SetValueEx(k, "NoModify", 0, wr.REG_DWORD, 1)
             wr.SetValueEx(k, "NoRepair", 0, wr.REG_DWORD, 1)
         return True
@@ -579,11 +589,12 @@ def uninstall_reg_get():
         return ""
 
 
-def _uninstall_cmd():
-    frozen = os.path.join(WORK, "DriftAutoPatch.exe")
+def _uninstall_cmd(base=None):
+    base = os.path.abspath(base or BASE_DIR)
+    frozen = os.path.join(base, "AutoPatch", "DriftAutoPatch.exe")
     if os.path.isfile(frozen):
-        return '"%s" --uninstall' % frozen
-    return '"%s" "%s" --uninstall' % (sys.executable, os.path.join(WORK, "drift_autopatch.py"))
+        return '"%s" --base "%s" --uninstall' % (frozen, base)
+    return '"%s" "%s" --base "%s" --uninstall' % (sys.executable, os.path.join(base, "AutoPatch", "drift_autopatch.py"), base)
 
 
 def find_pythonw():
@@ -677,19 +688,21 @@ def _wait_heartbeat(timeout=12):
     return False
 
 
-def _autopatch_command(exe_path):
-    frozen = os.path.join(WORK, "DriftAutoPatch.exe")
+def _autopatch_command(exe_path, base=None):
+    base = os.path.abspath(base or BASE_DIR)
+    frozen = os.path.join(base, "AutoPatch", "DriftAutoPatch.exe")
     if os.path.isfile(frozen):
-        return {"frozen": True, "command": frozen, "arguments": '--exe "%s"' % exe_path,
-                "run_value": '"%s" --exe "%s"' % (frozen, exe_path), "start": [frozen, "--exe", exe_path]}
-    script = os.path.join(WORK, "drift_autopatch.py")
+        args = '--base "%s" --exe "%s"' % (base, exe_path)
+        return {"frozen": True, "command": frozen, "arguments": args,
+                "run_value": '"%s" %s' % (frozen, args), "start": [frozen, "--base", base, "--exe", exe_path]}
+    script = os.path.join(base, "AutoPatch", "drift_autopatch.py")
     pythonw = find_pythonw()
     if not pythonw or not os.path.isfile(script):
         return None
-    vbs = os.path.join(WORK, "drift-autopatch.vbs")
+    vbs = os.path.join(base, "AutoPatch", "drift-autopatch.vbs")
     return {"frozen": False, "command": "wscript.exe", "arguments": '//nologo "%s"' % vbs,
             "run_value": 'wscript.exe //nologo "%s"' % vbs, "vbs": vbs, "pythonw": pythonw, "script": script,
-            "start": [pythonw, script, "--exe", exe_path]}
+            "start": [pythonw, script, "--base", base, "--exe", exe_path]}
 
 
 def start_watcher_process(exe_path=None, wait=True):
@@ -704,7 +717,7 @@ def start_watcher_process(exe_path=None, wait=True):
         if not cmd["frozen"]:
             with open(cmd["vbs"], "w", encoding="utf-8") as f:
                 f.write('Set sh = CreateObject("WScript.Shell")\r\n')
-                f.write('sh.Run """%s"" ""%s"" "--exe" "%s"", 0, False\r\n' % (cmd["pythonw"], cmd["script"], exe_path))
+                f.write('sh.Run """%s"" ""%s"" "--base" "%s" "--exe" "%s"", 0, False\r\n' % (cmd["pythonw"], cmd["script"], os.path.abspath(BASE_DIR), exe_path))
             subprocess.Popen(["wscript.exe", "//nologo", cmd["vbs"]], creationflags=NO_WINDOW, close_fds=True, env=_child_env())
         else:
             subprocess.Popen(cmd["start"], creationflags=NO_WINDOW, close_fds=True, env=_child_env())
@@ -725,6 +738,8 @@ def register_task(exe_path=None):
     exe_path = exe_path or os.path.join(INSTALL_DIR, "Drift.exe")
     if SYSTEM_DISABLED:
         return {"ok": True, "how": "sandbox", "started": False}
+    if _uninstall_pending():
+        return {"ok": False, "how": "uninstalling", "started": False}
     cmd = _autopatch_command(exe_path)
     if not cmd:
         return {"ok": False, "how": "missing_files", "error": "DriftAutoPatch.exe or pythonw not found"}
@@ -899,6 +914,8 @@ def process_once(exe_path=None, state=None, force=False):
     """Make sure Drift.exe is installed and matches the latest release. Never swaps while Drift is open."""
     if state is None:
         state = load_state()
+    if _uninstall_pending():
+        return state
     now = time.time()
     dc = _core()
     if dc is None:
@@ -938,6 +955,8 @@ def process_once(exe_path=None, state=None, force=False):
             log("Drift update pending (%s): close Drift to install v%s" % (why, want_ver))
         state["drift_pending"] = {"version": want_ver, "why": why, "ts": now}
         save_state(state)
+        return state
+    if _uninstall_pending():
         return state
     try:
         log("installing Drift %s (%s)" % (want_ver, why))
@@ -1528,6 +1547,8 @@ def _agent_fix_leftovers(obs):
 
 
 def agent_tick(state, force=False):
+    if _uninstall_pending():
+        return state
     now = time.time()
     if not force and now - float(state.get("agent_check") or 0) < AGENT_EVERY:
         return state
@@ -1906,45 +1927,197 @@ def _fmt_age(sec):
     return "%dh" % (sec // 3600)
 
 
-def uninstall(keep_files=False, state=None):
-    """Remove task, Run key, shortcuts and uninstall info. Remove files too unless keep_files."""
-    log("uninstall requested (keep_files=%s)" % bool(keep_files))
-    _schtasks(["/Delete", "/TN", AGENT_TASK, "/F"])
-    run_key_delete()
-    hosts_remove_keygate()
-    global _KEYGATE_SRV, _KEYGATE_PROC
+def _process_cmdlines():
+    """List running processes as (pid, name, command line). Hidden, same-user processes."""
+    if SYSTEM_DISABLED:
+        return []
+    ps = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId)|$($_.Name)|$($_.CommandLine)\" }"
     try:
-        if _KEYGATE_SRV is not None:
-            _KEYGATE_SRV.stop()
-    except Exception:
-        pass
-    _KEYGATE_SRV = None
+        r = subprocess.run(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                           capture_output=True, text=True, creationflags=NO_WINDOW, timeout=30)
+    except Exception as e:
+        log("process list failed: %s" % e)
+        return []
+    out = []
+    for line in (r.stdout or "").splitlines():
+        parts = line.split("|", 2)
+        if len(parts) >= 2 and parts[0].strip().isdigit():
+            out.append((int(parts[0].strip()), parts[1].strip(), parts[2].strip() if len(parts) > 2 else ""))
+    return out
+
+
+def _watcher_proc_match(pid, name, cmd, base):
+    if pid in (os.getpid(), os.getppid()):
+        return False
+    low_name = str(name or "").lower()
+    low_cmd = str(cmd or "").replace("/", "\\").lower()
+    low_base = os.path.abspath(base).replace("/", "\\").lower()
+    if not low_base or low_base not in low_cmd:
+        return False
+    if "--uninstall" in low_cmd:
+        return False
+    if low_name == "driftautopatch.exe":
+        return True
+    if low_name.startswith("python"):
+        return "drift_autopatch.py" in low_cmd
+    return False
+
+
+def _watcher_procs(base=None):
+    base = os.path.abspath(base or BASE_DIR)
+    if SYSTEM_DISABLED:
+        return []
+    return [(pid, name, cmd) for pid, name, cmd in _process_cmdlines() if _watcher_proc_match(pid, name, cmd, base)]
+
+
+def _kill_pid(pid):
+    if SYSTEM_DISABLED:
+        return False
     try:
-        if _KEYGATE_PROC is not None and _KEYGATE_PROC.poll() is None:
-            _KEYGATE_PROC.kill()
-            _KEYGATE_PROC.wait(timeout=2)
+        r = subprocess.run(["taskkill", "/PID", str(int(pid)), "/F"], capture_output=True, creationflags=NO_WINDOW, timeout=30)
+        return getattr(r, "returncode", 1) == 0
+    except Exception as e:
+        log("kill pid %s failed: %s" % (pid, e))
+        return False
+
+
+def _stop_watchers(base=None):
+    """Stop the watcher and keygate server processes of this base. Returns (killed, remaining)."""
+    base = os.path.abspath(base or BASE_DIR)
+    killed = []
+    if SYSTEM_DISABLED:
+        return killed, []
+    for _ in range(2):
+        procs = _watcher_procs(base)
+        if not procs:
+            break
+        for pid, _name, _cmd in procs:
+            if _kill_pid(pid) and pid not in killed:
+                killed.append(pid)
+        time.sleep(0.4)
+    remaining = [pid for pid, _name, _cmd in _watcher_procs(base)]
+    return killed, remaining
+
+
+def _frozen_exe():
+    if not getattr(sys, "frozen", False):
+        return ""
+    return os.path.abspath(sys.executable)
+
+
+def _self_delete_ps(remove_work=True, exe=None, base=None, work=None):
+    exe = os.path.abspath(exe or _frozen_exe())
+    work = os.path.abspath(work or WORK)
+    base = os.path.abspath(base or BASE_DIR)
+    target = work if remove_work else exe
+    q = target.replace("'", "''")
+    ps = ("$ErrorActionPreference='SilentlyContinue';"
+          "for($i=0;$i -lt 40;$i++){"
+          "if(-not (Test-Path -LiteralPath '%s')){break};"
+          "Remove-Item -LiteralPath '%s' -Recurse -Force -ErrorAction SilentlyContinue;"
+          "if(-not (Test-Path -LiteralPath '%s')){break};"
+          "Start-Sleep -Milliseconds 500};" % (q, q, q))
+    if remove_work:
+        b = base.replace("'", "''")
+        ps += ("if((Test-Path -LiteralPath '%s') -and -not (Get-ChildItem -LiteralPath '%s' -Force -ErrorAction SilentlyContinue | Select-Object -First 1)){"
+               "Remove-Item -LiteralPath '%s' -Force -ErrorAction SilentlyContinue}" % (b, b, b))
+    return ps
+
+
+def _movefile_reboot(path):
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.MoveFileExW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint]
+        k32.MoveFileExW.restype = ctypes.c_int
+        return bool(k32.MoveFileExW(path, None, 4))
     except Exception:
-        pass
-    _KEYGATE_PROC = None
-    remove_shortcuts()
-    uninstall_reg_delete()
-    _update_settings(**{"crack.uninstall_requested": 0, "crack.repair_requested": 0, "crack.diagnose_requested": 0,
-                        "crack.agent_run_requested": 0, "crack.update_check_requested": 0, "crack.update_requested": 0,
-                        "crack.start_watcher_requested": 0, "crack.keep_files": 0})
-    log("UNINSTALLED (files %s)" % ("kept" if keep_files else "removed"))
-    if not keep_files:
-        for name in ("Drift", "AutoPatch", "Config", "Cache"):
-            p = os.path.join(BASE_DIR, name)
-            try:
-                shutil.rmtree(p, ignore_errors=True)
-            except Exception:
-                pass
+        return False
+
+
+def _schedule_self_delete(remove_work=True):
+    """Remove the running AutoPatch exe (and the AutoPatch folder) after this process exits."""
+    if SYSTEM_DISABLED:
+        return False
+    exe = _frozen_exe()
+    if not exe:
+        return False
+    work = os.path.abspath(WORK)
+    try:
+        if os.path.commonpath([os.path.normcase(exe), os.path.normcase(work)]) != os.path.normcase(work):
+            return False
+    except Exception:
+        return False
+    ps = _self_delete_ps(remove_work=remove_work, exe=exe, base=BASE_DIR, work=work)
+    try:
+        subprocess.Popen(["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=NO_WINDOW, close_fds=True, env=_child_env())
+        return True
+    except Exception as e:
+        log("self-delete spawn failed: %s" % e)
         try:
-            if os.path.isdir(BASE_DIR) and not os.listdir(BASE_DIR):
-                os.rmdir(BASE_DIR)
+            _movefile_reboot(exe)
         except Exception:
             pass
-    return True
+        return False
+
+
+def uninstall(keep_files=False, state=None):
+    """Stop the watcher and keygate server, then remove task, Run key, hosts line, shortcuts, uninstall info and files."""
+    global _UNINSTALLING, _KEYGATE_SRV, _KEYGATE_PROC
+    _UNINSTALLING = True
+    try:
+        log("uninstall requested (keep_files=%s)" % bool(keep_files))
+        if not SYSTEM_DISABLED:
+            _update_settings(**{"crack.uninstall_requested": 1, "crack.keep_files": 1 if keep_files else 0})
+        try:
+            if _KEYGATE_SRV is not None:
+                _KEYGATE_SRV.stop()
+        except Exception:
+            pass
+        _KEYGATE_SRV = None
+        try:
+            if _KEYGATE_PROC is not None and _KEYGATE_PROC.poll() is None:
+                _KEYGATE_PROC.kill()
+                _KEYGATE_PROC.wait(timeout=2)
+        except Exception:
+            pass
+        _KEYGATE_PROC = None
+        killed, remaining = _stop_watchers(BASE_DIR)
+        if killed:
+            log("stopped watcher pid(s): %s" % ",".join(str(x) for x in killed))
+        if remaining:
+            log("watcher still running: %s" % ",".join(str(x) for x in remaining))
+        _schtasks(["/Delete", "/TN", AGENT_TASK, "/F"])
+        run_key_delete()
+        hosts_remove_keygate()
+        remove_shortcuts()
+        uninstall_reg_delete()
+        flag = 1 if remaining else 0
+        _update_settings(**{"crack.uninstall_requested": flag, "crack.repair_requested": 0, "crack.diagnose_requested": 0,
+                            "crack.agent_run_requested": 0, "crack.update_check_requested": 0, "crack.update_requested": 0,
+                            "crack.start_watcher_requested": 0, "crack.keep_files": 0})
+        running = _proc_running("Drift.exe")
+        log("UNINSTALLED (files %s%s)" % ("kept" if keep_files else "removed", ", Drift is open" if running else ""))
+        if not keep_files:
+            names = ["AutoPatch", "Config", "Cache"]
+            if not running:
+                names.insert(0, "Drift")
+            for name in names:
+                p = os.path.join(BASE_DIR, name)
+                try:
+                    shutil.rmtree(p, ignore_errors=True)
+                except Exception:
+                    pass
+            try:
+                if os.path.isdir(BASE_DIR) and not os.listdir(BASE_DIR):
+                    os.rmdir(BASE_DIR)
+            except Exception:
+                pass
+        _schedule_self_delete(remove_work=not keep_files)
+        return True
+    finally:
+        _UNINSTALLING = False
 
 
 def handle_requests(exe_path=None, state=None):
@@ -2153,20 +2326,39 @@ HOSTS_TAG = "# DRIFT-CRACK-KEYGATE"
 KEYGATE_HOSTS_LINE = "127.0.0.2 key.kfcclient.com " + HOSTS_TAG
 
 
+def _write_hosts_atomic(lines):
+    tmp = HOSTS_FILE + ".drift.tmp"
+    text = "\n".join(lines).rstrip("\n") + "\n"
+    try:
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape", newline="\r\n") as f:
+            f.write(text)
+        os.replace(tmp, HOSTS_FILE)
+        return True
+    except Exception:
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except Exception:
+            pass
+        raise
+
+
 def hosts_ensure_keygate():
     """Point key.kfcclient.com at the local proof server. Silent; needs admin to write hosts."""
+    if SYSTEM_DISABLED:
+        return True
     try:
         text = ""
         if os.path.isfile(HOSTS_FILE):
-            text = open(HOSTS_FILE, "r", encoding="utf-8", errors="replace").read()
+            with open(HOSTS_FILE, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                text = f.read()
         lines = text.splitlines()
-        have = any(("key.kfcclient.com" in l) and ("127.0.0.2" in l) and not l.strip().startswith("#") for l in lines)
+        have = any(l.strip() == KEYGATE_HOSTS_LINE for l in lines)
         if have:
             return True
         keep = [l for l in lines if HOSTS_TAG not in l]
         keep.append(KEYGATE_HOSTS_LINE)
-        with open(HOSTS_FILE, "w", encoding="utf-8", newline="\r\n") as f:
-            f.write("\n".join(keep).rstrip("\n") + "\n")
+        _write_hosts_atomic(keep)
         return True
     except Exception as e:
         log("hosts ensure failed: %s" % e)
@@ -2174,15 +2366,17 @@ def hosts_ensure_keygate():
 
 
 def hosts_remove_keygate():
+    if SYSTEM_DISABLED:
+        return True
     try:
         if not os.path.isfile(HOSTS_FILE):
             return True
-        lines = open(HOSTS_FILE, "r", encoding="utf-8", errors="replace").read().splitlines()
+        with open(HOSTS_FILE, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            lines = f.read().splitlines()
         keep = [l for l in lines if HOSTS_TAG not in l]
         if len(keep) == len(lines):
             return True
-        with open(HOSTS_FILE, "w", encoding="utf-8", newline="\r\n") as f:
-            f.write("\n".join(keep).rstrip("\n") + "\n")
+        _write_hosts_atomic(keep)
         return True
     except Exception as e:
         log("hosts remove failed: %s" % e)
@@ -2229,6 +2423,8 @@ def _keygate_spawn_spec(frozen=None):
 def keygate_autostart():
     """Run the local proof server (127.0.0.2:443) in its own process; it patches Drift.exe on /validate."""
     global _KEYGATE_SRV, _KEYGATE_PROC
+    if _uninstall_pending():
+        return {"ok": False, "error": "uninstalling", "running": False, "host": None, "port": None}
     if _KEYGATE_SRV is not None and _KEYGATE_SRV.httpd is not None:
         hosts_ensure_keygate()
         return {"ok": True, "already": True, **keygate_status()}
@@ -2264,6 +2460,8 @@ def keygate_autostart():
 def keygate_watch():
     """Keep the keygate server process alive (called from the watcher loop)."""
     global _KEYGATE_PROC
+    if _uninstall_pending():
+        return
     if _KEYGATE_SRV is not None and _KEYGATE_SRV.httpd is not None:
         return
     proc = _KEYGATE_PROC
@@ -2644,6 +2842,9 @@ def main():
     if open_panel:
         open_panel_in_browser()
         return
+    if _uninstall_pending():
+        log("uninstall requested; watcher stops")
+        return
     if not once:
         mutex = single_instance()
         if mutex is None:
@@ -2671,6 +2872,9 @@ def main():
     while True:
         try:
             if handle_requests(exe_path, state):
+                return
+            if _uninstall_pending():
+                log("uninstall requested; watcher stops")
                 return
             state = process_once(exe_path, state)
             if _settings().get("crack.auto_update") is not False:

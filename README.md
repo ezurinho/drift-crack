@@ -7,6 +7,7 @@ Drift.exe is **never modified**. This project only replaces the official bootstr
 What it does:
 - **Install**: `DriftSetup.exe` downloads the official Drift ZIP (from the official release API, with the official GitLab ZIP as fallback), checks the sha256, extracts only the Drift files and puts them in `%LOCALAPPDATA%\DriftExternal\Drift`.
 - **No ads, no key prompt**: there is no ad window and no license key field. Drift 1.3.68 checks a signed server proof, so the loader ships a local proof helper (see **Key gate** below).
+- **Uninstall (v0.1.3)**: stops the watcher and keygate server of the install folder, removes the hosts line, task, Run key, shortcuts, uninstall entry and files, and cleans up the running `AutoPatch\DriftAutoPatch.exe` after exit. Custom `--dir PATH` installs pass `--base "<base>"` to the watcher and the uninstaller.
 - **Key gate (v0.1.2)**: Drift 1.3.68 checks the key with a signed server proof. The key gate is bypassed live in memory: `drift_keygate.py` replaces the 4 embedded RSA key blobs in `.rdata` on `/validate`, and the watcher patches the TLS cert SPKI pin into the `Drift.exe` pin list slot 9 (`PIN_ARRAY_RVA 0xB30730`) about 0.55 s after `Drift.exe` starts. No disk edit, no `.text` or VM change. A local proof server signs the replies with our own key. See **Key gate (v0.1.2)** below.
 - **Shortcuts**: `Drift` on the Desktop and in the Start Menu. Uninstall entry in Windows Settings (`Drift Crack`).
 - **Auto-update of Drift**: a hidden watcher (`DriftAutoPatch` task, every 2 min + at logon, HKCU Run key fallback) checks the official release (`driftext.json` + `active-release`) every 10 minutes. When Drift releases a new version, it downloads the ZIP, checks the sha256 and swaps `Drift.exe` only when Drift is closed. While Drift is open it waits.
@@ -22,7 +23,7 @@ What it does:
 - **Crack panel**: a small local panel at `http://127.0.0.1:18446`, opened with `DriftAutoPatch.exe --panel`. It shows Drift (installed + version), Release, Watcher heartbeat, Agent, Update, Task and Repair, with buttons: **Diagnose**, **Run agent now**, **Check for update** (and **Update now**), **Repair everything**, **Start watcher**, **Uninstall** (keep Drift files or remove everything).
 - **Repair everything**: one button (or `DriftSetup.exe --repair`) that refreshes the release, installs/repairs Drift, verifies the sha256, removes old `.new` / `.old` files, rebuilds shortcuts, re-registers the watcher, writes the uninstall entry, resets the agent memory and adds a Defender exclusion if Defender is on and the folder is missing. It writes each step to `Config\drift-repair.json`.
 - **Diagnose**: checks everything fresh and writes `Config\drift-diagnose.json` (shown in the panel).
-- **Uninstall**: removes the task, the HKCU Run key, the shortcuts and the uninstall entry. From the panel you can keep the Drift files or remove everything.
+- **Uninstall**: stops the watcher and the keygate server of this install folder, then removes the task, the HKCU Run key, the hosts line, the shortcuts, the uninstall entry and the files. A hidden cleanup removes the running `AutoPatch\DriftAutoPatch.exe` after exit. If `Drift.exe` is open, the `Drift` folder is kept. From the panel you can keep the Drift files or remove everything. Custom `--dir PATH` installs pass `--base "<base>"` to the watcher and the uninstaller.
 
 ## Download
 
@@ -43,9 +44,9 @@ What it does:
 Command line:
 - `DriftSetup.exe --silent [--dir PATH] [--json]` installs without the GUI.
 - `DriftSetup.exe --repair [--dir PATH] [--json]` repairs without the GUI.
-- `DriftSetup.exe --test DIR` runs a sandbox install + repair in `DIR` (no system changes). Set `DRIFT_TEST_ZIP` to use a local ZIP.
+- `DriftSetup.exe --test DIR` runs a sandbox install + repair in `DIR` (no system changes). It refuses a non-empty folder without a test marker. Set `DRIFT_TEST_ZIP` to use a local ZIP.
 - `DriftAutoPatch.exe --once` runs one check and exits.
-- `DriftAutoPatch.exe --uninstall [--keep]` removes the task, Run key, shortcuts and uninstall entry. `--keep` keeps the Drift files.
+- `DriftAutoPatch.exe --base DIR --uninstall [--keep]` stops the watcher and keygate server for `DIR` and removes the task, Run key, hosts line, shortcuts, uninstall entry and files. `--keep` keeps the Drift files. The UninstallString in Windows Settings passes `--base` too.
 - `DriftAutoPatch.exe --panel` opens the panel in the default browser.
 
 ## Files
@@ -63,7 +64,7 @@ Command line:
 | `version.json` | Self-update manifest (version + sha256 + size + URL of every release file). |
 | `hashes.json` | Official Drift hashes (Drift.exe, Drift.zip, release JSON, driftext.json) and mirror hashes. |
 | `driftext.json` | Mirror copy of the official version check file. |
-| `notes_v0.1.2.md` | Release notes. |
+| `notes_v0.1.3.md` | Release notes. |
 
 ## Folders (after install)
 
@@ -100,9 +101,9 @@ Drift 1.3.68 does not check the key on your PC. It posts the key to `https://key
    - `GET /api/v1/keys/activate`: `{"activated":true}`.
    - Anything else: 404 JSON.
 
-The watcher starts the proof server, adds the hosts line and runs the cert-pin loop when it runs; Uninstall removes the hosts line and stops the server. The helpers are tested offline in `tests.py` (`test_keygate_proof_server`, `test_keygate_blob_patch`, `test_keygate_pinlist_and_autostart`, `test_keygate_loader_integration`). Deployed end-to-end verified on the PC in a hidden desktop (no Roblox): manifest 200, `/validate` 200, `/activate` true, no failure lines, verdict ok. `autopatch.log` shows `keygate pinlist pid=... ok=True` and `keygate auto-patch pid=... ok=True (all 4 blobs patched)`. See `KEYGATE.md` for the blob table, the server API and the test notes.
+The watcher starts the proof server, adds the hosts line and runs the cert-pin loop when it runs; Uninstall stops the watcher and the proof server process, removes the hosts line and removes the files. Sandbox mode (`--sandbox`) never edits the real hosts file, and hosts writes use a temp file + replace. The helpers are tested offline in `tests.py` (`test_keygate_proof_server`, `test_keygate_blob_patch`, `test_keygate_pinlist_and_autostart`, `test_keygate_loader_integration`). Deployed end-to-end verified on the PC in a hidden desktop (no Roblox): manifest 200, `/validate` 200, `/activate` true, no failure lines, verdict ok. `autopatch.log` shows `keygate pinlist pid=... ok=True` and `keygate auto-patch pid=... ok=True (all 4 blobs patched)`. See `KEYGATE.md` for the blob table, the server API and the test notes.
 
-Limits in v0.1.2:
+Limits in v0.1.3:
 - `/redeem` was not exercised live (the plain `key.txt` path goes straight to `/validate`). The periodic `/validate` heartbeat was not seen in the 10 s quiet window; replies are dynamic per request, so it should work.
 - `keyB`/`ctxB` are patched, but lease token checks were not decoded; `/validate` and `/redeem` do not use lease.
 - The hosts line needs admin rights.
@@ -115,7 +116,7 @@ Needs Python 3.14 with PyInstaller and `cryptography` (for the key-gate RSA keys
 python build.py
 ```
 
-It builds `dist\DriftAutoPatch.exe` and `dist\DriftSetup.exe` and copies the sources, `version.json` and `notes_v0.1.2.md` to `dist\`.
+It builds `dist\DriftAutoPatch.exe` and `dist\DriftSetup.exe` and copies the sources, `version.json` and `notes_v0.1.3.md` to `dist\`.
 
 Run the tests:
 
