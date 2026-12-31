@@ -1,33 +1,33 @@
 {
-  "version": "0.1.4",
+  "version": "0.1.5",
   "files": {
     "DriftSetup.exe": {
-      "sha256": "6455e2a9bc00e46f3c3c66655165b87295b786940246245b3cc6f70996cae497",
-      "size": 27095019,
+      "sha256": "91c4e9a48cecec4a5d1cff317c7166341be32cdacf9544fc2d6cf026c6c03d3b",
+      "size": 27105332,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/DriftSetup.exe"
     },
     "DriftAutoPatch.exe": {
-      "sha256": "dc74fc2f72a6d38e5ee83877d2cb738176615ba4d74d44568fbebb4d23dfd1c8",
-      "size": 14182047,
+      "sha256": "bb58a360c31d2819bc84975ea5a80847647c5a9bac2dd47d2fda91f8e6a51c39",
+      "size": 14188785,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/DriftAutoPatch.exe"
     },
     "drift_core.py": {
-      "sha256": "31be488ae215a04b544ca06ae90e10f1e10308a3f32d8300508a4d2da322bc72",
+      "sha256": "429ece96e4761f868887a99d86bcbaf2be17f5a9b9b0bed515aef9c375eccd84",
       "size": 20477,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/drift_core.py"
     },
     "drift_keygate.py": {
-      "sha256": "0c572b63f34797ba747781338c94eac71c630d36361c36bdce9ab5b120cd9eb9",
-      "size": 44400,
+      "sha256": "10fe1c1430342a4984678a8f1245f443ed7ab2563f0e5be7dd3ab92e3f95f6a0",
+      "size": 57942,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/drift_keygate.py"
     },
     "drift_autopatch.py": {
-      "sha256": "f2e87cf0d03b2a34c927c49338a11774ac93c7eeb421b6d31d1a4ae5a3ee54a7",
-      "size": 116747,
+      "sha256": "58bce0e1c799c83f8454b13d7960c051d5e4e3332df12fdcdcbba771cff6c90c",
+      "size": 113836,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/drift_autopatch.py"
     },
     "crack_ui.js": {
-      "sha256": "86395f796e291ad4a5f227e0bfec7d565d13f8a44cb047f6744aa690a325e3a9",
+      "sha256": "1163b8e69060af61ce880e7688f34896850e92f27e5ea37dbcc787ac0cd5fd69",
       "size": 21548,
       "url": "https://github.com/ezurinho/drift-crack/releases/latest/download/crack_ui.js"
     }

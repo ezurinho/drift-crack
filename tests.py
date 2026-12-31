@@ -1049,7 +1049,7 @@ def test_panel_api():
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
                 assert code == 200, code
                 st = json.loads(body)
-                assert st["version"] == "0.1.4", st
+                assert st["version"] == "0.1.5", st
                 assert st["drift"]["installed"] is True and st["drift"]["version"] == "1.3.68", st["drift"]
                 assert st["release"]["version"] == "1.3.68" and st["release"]["source"] == "api", st["release"]
                 assert st["watcher"]["running"] is True and st["watcher"]["heartbeat_age"] < 30, st["watcher"]
@@ -1090,7 +1090,7 @@ def test_panel_api():
                                           headers={"X-Requested-With": "DriftCrack", "X-Drift-Token": token, "Origin": base_url})
                 assert code == 200, (code, body)
                 res = json.loads(body)
-                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.4", res
+                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.5", res
                 assert ap._settings().get("crack.diagnose_requested") == 1
                 assert ap.handle_requests(None, state) is False
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
@@ -1372,9 +1372,9 @@ def test_ui_and_repo_files():
         assert r.returncode == 0, r.stderr
 
     vj = dc.read_json(os.path.join(ROOT, "version.json"))
-    assert vj and vj.get("version") == "0.1.4", vj
-    assert ap.CRACK_VERSION == "0.1.4" and dc.CRACK_VERSION == "0.1.4", (ap.CRACK_VERSION, dc.CRACK_VERSION)
-    assert 'var VERSION = "0.1.4";' in js, "crack_ui.js version"
+    assert vj and vj.get("version") == "0.1.5", vj
+    assert ap.CRACK_VERSION == "0.1.5" and dc.CRACK_VERSION == "0.1.5", (ap.CRACK_VERSION, dc.CRACK_VERSION)
+    assert 'var VERSION = "0.1.5";' in js, "crack_ui.js version"
     files = vj.get("files", {})
     for name in ("DriftSetup.exe", "DriftAutoPatch.exe", "drift_core.py", "drift_autopatch.py", "crack_ui.js"):
         assert name in files and files[name].get("sha256") and files[name].get("url"), name
@@ -1387,7 +1387,7 @@ def test_ui_and_repo_files():
     src = open(os.path.join(INSTALLER_DIR, "DriftSetup.py"), encoding="utf-8").read()
     for flag in ("--silent", "--repair", "--dir", "--test"):
         assert flag in src, flag
-    assert "Setup 0.1.4" in src, "DriftSetup.py version"
+    assert "Setup 0.1.5" in src, "DriftSetup.py version"
 
 
 def test_misc_helpers():
@@ -1617,6 +1617,201 @@ def kg_manifest_fixture():
     return raw, payload, orig
 
 
+def _offsets_msgs(resp, req, session_token):
+    nonce = resp["nonce"]
+    sess_hex = hashlib.sha256(session_token.encode("ascii")).hexdigest()
+    msg1 = ("drift-offsets-response-v2|" + req["release_id"] + "|" + req["hwid"] + "|" + resp["alg"]
+            + "|" + nonce + "|" + sess_hex).encode("ascii")
+    msg2 = ("drift-offsets-response-v3|" + req["release_id"] + "|" + req["hwid"] + "|" + resp["alg"]
+            + "|" + nonce + "|" + req["nonce"] + "|" + req["text_sha256"] + "|" + req["file_sha256"]
+            + "|" + str(resp["iat"]) + "|" + str(resp["exp"]) + "|" + sess_hex).encode("ascii")
+    return msg1, msg2
+
+
+def _verify_offsets_reply(resp, der_b, req, session_token, plaintext=None):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    msg1, msg2 = _offsets_msgs(resp, req, session_token)
+    assert kg.rsa_verify_sha256(der_b, hashlib.sha256(msg1).digest(), kg.b64d(resp["signature"])) is True
+    assert kg.rsa_verify_sha256(der_b, hashlib.sha256(msg2).digest(), kg.b64d(resp["signature_v3"])) is True
+    key = hashlib.sha256(
+        b"drift-offsets-v2|" + resp["signature"].encode("ascii") + b"|" + session_token.encode("ascii")
+        + b"|" + resp["nonce"].encode("ascii")
+    ).digest()
+    assert key == kg.offsets_key(resp["signature"], session_token, resp["nonce"])
+    raw = kg.b64d(resp["payload"])
+    assert len(raw) > 12 + 16
+    aad = (req["release_id"] + "|" + req["hwid"] + "|" + resp["nonce"]).encode("ascii")
+    plain = AESGCM(key).decrypt(raw[:12], raw[12:], aad)
+    assert plain == (kg.default_offsets_plaintext() if plaintext is None else bytes(plaintext))
+    obj = json.loads(plain.decode("utf-8"))
+    assert len(obj) == 317 and set(obj) == set(kg.OFFSETS_NAMES)
+    assert all(isinstance(v, int) and not isinstance(v, bool) for v in obj.values())
+    return obj
+
+
+def test_keygate_lease():
+    with sandbox() as sb:
+        keys = kg.ensure_keys(tempfile.mkdtemp(prefix="drift-kg-"))
+        raw, payload, orig = kg_manifest_fixture()
+        req = kg_request("0123456789abcdef0123456789abcdef")
+        session = "0123456789abcdef" * 4
+        now = 1800000000
+        resp = kg.lease_reply(req, keys["privB"], session, now=now)
+        assert resp["success"] is True and resp["error"] is False
+        assert resp["lease"] == resp["lease_token"] == resp["token"]
+        assert len(resp["renew_nonce"]) == 64 and all(c in "0123456789abcdef" for c in resp["renew_nonce"])
+        assert len(resp["lease_id"]) == 32
+        assert resp["iat"] == now and resp["exp"] == now + kg.LEASE_TTL
+        ok, raw_tok = kg.verify_token(resp["lease"], keys["derB"], keys["pinB"])
+        assert ok is True
+        pl = json.loads(raw_tok)
+        assert pl["kind"] == kg.LEASE_KIND and pl["v"] == kg.LEASE_V
+        assert pl["lease_id"] == resp["lease_id"] and pl["hwid"] == req["hwid"]
+        assert pl["session_sha256"] == hashlib.sha256(session.encode()).hexdigest()
+        assert pl["release_id"] == req["release_id"] and pl["release_channel"] == req["release_channel"]
+        assert pl["text_sha256"] == req["text_sha256"] and pl["file_sha256"] == req["file_sha256"]
+        assert pl["request_nonce"] == req["nonce"] and pl["exp"] == now + kg.LEASE_TTL and pl["iat"] == now
+        assert kg.verify_token(resp["lease"], keys["derA"], keys["pinA"])[0] is False
+        resp2 = kg.lease_reply(req, keys["privB"], session, now=now, lease_id="ab" * 16,
+                               renew_nonce="cd" * 32, ttl=120)
+        assert resp2["lease_id"] == "ab" * 16 and resp2["renew_nonce"] == "cd" * 32 and resp2["exp"] == now + 120
+
+        clock = [now]
+        svc_nob = kg.KeyGateService(keys["privA"], raw, clock=lambda: clock[0])
+        status, data, info = svc_nob.dispatch("POST", kg.LEASE_PATH, json.dumps(req).encode())
+        assert status == 500 and info["error"] == "no keyB"
+        svc = kg.KeyGateService(keys["privA"], raw, priv_b=keys["privB"], clock=lambda: clock[0])
+        status, data, info = svc.dispatch("POST", kg.VALIDATE_PATH, json.dumps(req).encode())
+        assert status == 200
+        v = json.loads(data)
+        status, data, info = svc.dispatch("POST", kg.LEASE_PATH, json.dumps(req).encode())
+        assert status == 200 and info["kind"] == "session_lease"
+        l1 = json.loads(data)
+        ok, raw_tok = kg.verify_token(l1["lease"], keys["derB"], keys["pinB"])
+        assert ok is True
+        pl1 = json.loads(raw_tok)
+        assert pl1["session_sha256"] == hashlib.sha256(v["session_token"].encode()).hexdigest()
+        assert len(l1["renew_nonce"]) == 64 and all(c in "0123456789abcdef" for c in l1["renew_nonce"])
+        assert info["lease_id"] == l1["lease_id"] and info["session_sha256"] == pl1["session_sha256"]
+        assert info["exp"] == now + kg.LEASE_TTL and info["iat"] == now and info["kind"] == "session_lease"
+        clock[0] += 10
+        status, data, info = svc.dispatch("POST", kg.LEASE_RENEW_PATH, json.dumps(req).encode())
+        assert status == 200
+        l2 = json.loads(data)
+        assert l2["lease_id"] == l1["lease_id"] and l2["renew_nonce"] == l1["renew_nonce"]
+        assert l2["lease"] != l1["lease"] and l2["iat"] == now + 10 and l2["exp"] == now + 10 + kg.LEASE_TTL
+        ok, raw_tok2 = kg.verify_token(l2["lease"], keys["derB"], keys["pinB"])
+        assert ok is True and json.loads(raw_tok2)["lease_id"] == l1["lease_id"]
+        status, data, info = svc.dispatch("POST", kg.LEASE_PATH, b"not json")
+        assert status == 400 and json.loads(data)["error"] == "bad json"
+        status, data, info = svc.dispatch("GET", kg.LEASE_PATH)
+        assert status == 404
+
+
+def test_keygate_offsets():
+    with sandbox() as sb:
+        keys = kg.ensure_keys(tempfile.mkdtemp(prefix="drift-kg-"))
+        raw, payload, orig = kg_manifest_fixture()
+        req = kg_request("26f7d2be4c1e7c14d0e2cd8137fb9c07")
+        session = "0123456789abcdef" * 4
+        now = 1800000000
+        resp = kg.offsets_reply(req, keys["privB"], session, now=now, nonce="ab" * 16,
+                                nonce12=bytes(range(12)))
+        assert resp["success"] is True and resp["release_id"] == req["release_id"]
+        assert resp["alg"] == "AES-256-GCM" and resp["protocol"] == 3
+        assert resp["nonce"] == "ab" * 16 and resp["request_nonce"] == req["nonce"]
+        assert resp["iat"] == now and resp["exp"] == now + kg.OFFSETS_TTL
+        assert resp["text_sha256"] == req["text_sha256"] and resp["file_sha256"] == req["file_sha256"]
+        assert kg.b64d(resp["payload"])[:12] == bytes(range(12))
+        obj = _verify_offsets_reply(resp, keys["derB"], req, session)
+        assert all(v == 0 for v in obj.values())
+
+        # custom plaintext values survive the round trip
+        custom = json.dumps({n: i + 1 for i, n in enumerate(kg.OFFSETS_NAMES)}, separators=(",", ":")).encode()
+        resp_c = kg.offsets_reply(req, keys["privB"], session, plaintext=custom, now=now)
+        obj_c = _verify_offsets_reply(resp_c, keys["derB"], req, session, plaintext=custom)
+        assert obj_c[kg.OFFSETS_NAMES[0]] == 1 and obj_c[kg.OFFSETS_NAMES[-1]] == 317
+        assert resp_c["nonce"] != resp["nonce"] and len(resp_c["nonce"]) == 32
+
+        # wrong signature key and wrong aad both fail
+        wrong_ok = True
+        try:
+            _verify_offsets_reply(resp, keys["derA"], req, session)
+            wrong_ok = False
+        except AssertionError:
+            pass
+        assert wrong_ok
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        bad_aad = (req["release_id"] + "|" + req["hwid"] + "|" + resp["nonce"] + "x").encode("ascii")
+        rawp = kg.b64d(resp["payload"])
+        aad_ok = True
+        try:
+            AESGCM(kg.offsets_key(resp["signature"], session, resp["nonce"])).decrypt(rawp[:12], rawp[12:], bad_aad)
+            aad_ok = False
+        except Exception:
+            pass
+        assert aad_ok
+        assert kg.offsets_key(resp["signature"], session, resp["nonce"]) != kg.offsets_key(
+            resp["signature"], "f" * 64, resp["nonce"])
+        assert kg.offsets_aad("r", "h", "n") == b"r|h|n"
+        mixed = json.loads(kg.default_offsets_plaintext({"AbsolutePosition": 5}).decode())
+        assert mixed["AbsolutePosition"] == 5 and mixed["Camera"] == 0 and len(mixed) == 317
+
+        # service route: needs priv_b, uses last session token, logs info
+        svc_nob = kg.KeyGateService(keys["privA"], raw, clock=lambda: now)
+        status, data, info = svc_nob.dispatch("POST", kg.OFFSETS_PATH, json.dumps(req).encode())
+        assert status == 500 and info["error"] == "no keyB"
+        svc = kg.KeyGateService(keys["privA"], raw, priv_b=keys["privB"], clock=lambda: now)
+        status, data, info = svc.dispatch("POST", kg.OFFSETS_PATH, json.dumps(req).encode())
+        assert status == 200 and info["kind"] == "offsets"
+        first = json.loads(data)
+        assert info["release_id"] == req["release_id"] and info["protocol"] == 3
+        assert info["iat"] == now and info["exp"] == now + kg.OFFSETS_TTL
+        assert info["signature_len"] == len(first["signature"])
+        assert info["signature_v3_len"] == len(first["signature_v3"])
+        assert info["payload_len"] == len(kg.b64d(first["payload"]))
+        _verify_offsets_reply(first, keys["derB"], req, svc.last_session_token)
+        status, data, info = svc.dispatch("POST", kg.OFFSETS_PATH, b"nope")
+        assert status == 400 and json.loads(data)["error"] == "bad json"
+        status, data, info = svc.dispatch("GET", kg.OFFSETS_PATH)
+        assert status == 404
+        # custom plaintext through the service (callable + bytes)
+        svc_c = kg.KeyGateService(keys["privA"], raw, priv_b=keys["privB"], clock=lambda: now,
+                                  offsets_plaintext=lambda: custom)
+        status, data, info = svc_c.dispatch("POST", kg.OFFSETS_PATH, json.dumps(req).encode())
+        assert status == 200
+        _verify_offsets_reply(json.loads(data), keys["derB"], req, svc_c.last_session_token, plaintext=custom)
+        # validate then offsets: session token from validate is the one used for the key
+        svc_v = kg.KeyGateService(keys["privA"], raw, priv_b=keys["privB"], clock=lambda: now)
+        status, data, info = svc_v.dispatch("POST", kg.VALIDATE_PATH, json.dumps(req).encode())
+        assert status == 200
+        vresp = json.loads(data)
+        status, data, info = svc_v.dispatch("POST", kg.OFFSETS_PATH, json.dumps(req).encode())
+        assert status == 200
+        _verify_offsets_reply(json.loads(data), keys["derB"], req, vresp["session_token"])
+        # ProofServer wiring passes priv_b and offsets_plaintext
+        srv = kg.ProofServer(priv=keys["privA"], manifest_bytes=raw, host="127.0.0.1", port=0,
+                             priv_b=keys["privB"], offsets_plaintext=custom)
+        srv.start()
+        try:
+            code, _h, body = http_req("http://127.0.0.1:%d%s" % (srv.port, kg.VALIDATE_PATH), method="POST",
+                                      headers={"Content-Type": "application/json"},
+                                      data=json.dumps(req).encode())
+            assert code == 200
+            sess = json.loads(body)["session_token"]
+            code, _h, body = http_req("http://127.0.0.1:%d%s" % (srv.port, kg.OFFSETS_PATH), method="POST",
+                                      headers={"Content-Type": "application/json"},
+                                      data=json.dumps(req).encode())
+            assert code == 200
+            _verify_offsets_reply(json.loads(body), keys["derB"], req, sess, plaintext=custom)
+        finally:
+            srv.stop()
+        # names list sanity: unique, no whitespace, stable size
+        assert len(kg.OFFSETS_NAMES) == 317 and len(set(kg.OFFSETS_NAMES)) == 317
+        assert all(n and not any(c.isspace() for c in n) for n in kg.OFFSETS_NAMES)
+        assert "AbsolutePosition" in kg.OFFSETS_NAMES
+
+
 def test_keygate_proof_server():
     with sandbox() as sb:
         # spec table matches DRIFT_KEY_PLAN.md / PROOF_VERIFY.md
@@ -1652,7 +1847,7 @@ def test_keygate_proof_server():
         assert keys2["derA"] == keys["derA"] and keys2["derB"] == keys["derB"]
 
         blobs = kg.make_blobs(keys["derA"], keys["pinA"], keys["derB"], keys["pinB"])
-        assert [b["name"] for b in blobs] == ["keyA", "ctxA", "keyB", "ctxB"]
+        assert [b["name"] for b in blobs] == ["keyA", "ctxA", "keyB", "ctxB", "keyC", "ctxC"]
         for b in blobs:
             sp = kg.KEY_SPECS[b["name"]]
             assert b["size"] == sp["size"] and b["va"] == sp["va"] and b["rva"] == sp["rva"]
@@ -1660,10 +1855,12 @@ def test_keygate_proof_server():
             assert kg.decode_blob(b["encoded"], sp["init"], sp["addc"], sp["subc"]) == b["plain"]
             assert b["plain_sha256"] == hashlib.sha256(b["plain"]).hexdigest()
         assert kg.decode_key_blob("ctxA", blobs[1]["encoded"]).decode("ascii") == keys["pinA"]
+        assert kg.decode_key_blob("keyC", blobs[4]["encoded"]) == keys["derB"]
+        assert kg.decode_key_blob("ctxC", blobs[5]["encoded"]).decode("ascii") == keys["pinB"]
         blob_file = sb.path("patch_blobs.json")
         kg.save_blobs(blob_file, blobs)
         loaded = kg.load_blobs(blob_file)
-        assert len(loaded) == 4
+        assert len(loaded) == 6
         for a, b in zip(blobs, loaded):
             assert a["name"] == b["name"] and a["encoded"] == b["encoded"] and a["plain"] == b["plain"]
         try:
@@ -1861,9 +2058,9 @@ def test_keygate_blob_patch():
 
         fake = FakeMemory(min_rva, max_end, base=base)
         res = kg.patch_process(1234, blobs, api=fake)
-        assert res["ok"] is True and res["detail"] == "all 4 blobs patched", res
-        assert res["base"] == base and len(res["blobs"]) == 4
-        assert fake.opened == [1234] and fake.closed == 1 and len(fake.writes) == 4
+        assert res["ok"] is True and res["detail"] == "all 6 blobs patched", res
+        assert res["base"] == base and len(res["blobs"]) == 6
+        assert fake.opened == [1234] and fake.closed == 1 and len(fake.writes) == 6
         for item, b in zip(res["blobs"], blobs):
             assert item["name"] == b["name"] and item["write"] == "ok"
             assert item["changed"] is True and item["decode_match"] is True
@@ -2137,10 +2334,10 @@ def test_keygate_loader_integration():
         for name in ("keyA.pem", "keyA.der", "keyA_pin.txt", "keyB.pem", "keyB.der", "keyB_pin.txt",
                      "patch_blobs.json", "active-release.json", "server.crt", "server.key"):
             assert os.path.isfile(os.path.join(ap.KEYGATE_DIR, name)), name
-        assert len(prep["blob_list"]) == 4 and prep["blobs"] == 4
+        assert len(prep["blob_list"]) == 6 and prep["blobs"] == 6
         keys = kg.load_keys(ap.KEYGATE_DIR)
         assert prep["pins"]["keyA"] == keys["pinA"] and prep["pins"]["keyB"] == keys["pinB"]
-        assert len(kg.load_blobs(ap.KEYGATE_BLOBS)) == 4
+        assert len(kg.load_blobs(ap.KEYGATE_BLOBS)) == 6
         assert kg.load_manifest(ap.KEYGATE_MANIFEST) == raw
         prep2 = ap.keygate_prepare(manifest_bytes=raw)
         assert prep2["ok"] is True and prep2["pins"] == prep["pins"]
@@ -2155,7 +2352,7 @@ def test_keygate_loader_integration():
 
         with Patched(kgm, find_process_pids=lambda name: [77], patch_process=fake_patch):
             res = ap.keygate_patch(blobs=prep["blob_list"])
-            assert res["ok"] is True and res["pid"] == 77 and fake_calls == [(77, 4)], res
+            assert res["ok"] is True and res["pid"] == 77 and fake_calls == [(77, 6)], res
         with Patched(kgm, find_process_pids=lambda name: []):
             res = ap.keygate_patch(blobs=prep["blob_list"])
             assert res["ok"] is False and "not running" in res["error"], res
@@ -2178,13 +2375,25 @@ def test_keygate_loader_integration():
                 resp = json.loads(body)
                 ok, raw_tok = kg.verify_token(resp["activation_token"], keys["derA"], keys["pinA"])
                 assert ok is True and json.loads(raw_tok)["request_nonce"] == "abcd1234"
-                assert fake_calls == [(123, 4)], fake_calls
+                assert fake_calls == [(123, 6)], fake_calls
                 req2 = kg_request("ef567890")
                 code, _h, body = http_req(base_url + kg.VALIDATE_PATH, method="POST",
                                           headers={"Content-Type": "application/json"},
                                           data=json.dumps(req2).encode())
-                assert code == 200 and json.loads(body)["session_token"] != resp["session_token"]
-                assert fake_calls == [(123, 4)], fake_calls
+                assert code == 200
+                resp2 = json.loads(body)
+                assert resp2["session_token"] != resp["session_token"]
+                assert fake_calls == [(123, 6)], fake_calls
+                # offsets route works through the started server and uses the latest session token
+                code, _h, body = http_req(base_url + kg.OFFSETS_PATH, method="POST",
+                                          headers={"Content-Type": "application/json"},
+                                          data=json.dumps(req2).encode())
+                assert code == 200, code
+                off = json.loads(body)
+                assert off["success"] is True and off["release_id"] == req2["release_id"]
+                assert off["alg"] == kg.OFFSETS_ALG and off["protocol"] == kg.OFFSETS_PROTOCOL
+                assert off["request_nonce"] == req2["nonce"]
+                _verify_offsets_reply(off, keys["derB"], req2, resp2["session_token"])
             finally:
                 srv.stop()
 
@@ -2205,7 +2414,7 @@ def test_keygate_loader_integration():
         # docs + packaging references
         readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in readme and "Key gate" in readme
-        notes = open(os.path.join(ROOT, "notes_v0.1.4.md"), encoding="utf-8").read()
+        notes = open(os.path.join(ROOT, "notes_v0.1.5.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in notes
         assert os.path.isfile(os.path.join(ROOT, "KEYGATE.md"))
         build_src = open(os.path.join(ROOT, "build.py"), encoding="utf-8").read()
@@ -2716,6 +2925,8 @@ TESTS = [
     test_ui_and_repo_files,
     test_misc_helpers,
     test_keygate_proof_server,
+    test_keygate_lease,
+    test_keygate_offsets,
     test_keygate_blob_patch,
     test_keygate_pinlist_and_autostart,
     test_keygate_loader_integration,

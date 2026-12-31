@@ -49,6 +49,13 @@ LEASE_RENEW_PATH = "/api/v1/keys/lease/renew"
 LEASE_KIND = "session_lease"
 LEASE_V = 1
 LEASE_TTL = 3600
+OFFSETS_PATH = "/api/v1/keys/offsets"
+OFFSETS_TTL = 600
+OFFSETS_PROTOCOL = 3
+OFFSETS_ALG = "AES-256-GCM"
+OFFSETS_V2_PREFIX = "drift-offsets-response-v2|"
+OFFSETS_V3_PREFIX = "drift-offsets-response-v3|"
+OFFSETS_KEY_PREFIX = b"drift-offsets-v2|"
 
 REQUIRED_FIELDS = ("hwid", "nonce", "release_id", "release_channel", "text_sha256", "file_sha256")
 REQUEST_FIELDS = (
@@ -63,8 +70,10 @@ KEY_SPECS = {
     "ctxA": {"va": 0x140A34FA0, "rva": 0xA34FA0, "file_off": 0xA33DA0, "size": 64, "init": 0xD7, "addc": 7, "subc": 0x1B},
     "keyB": {"va": 0x140A34FE0, "rva": 0xA34FE0, "file_off": 0xA33DE0, "size": 294, "init": 2, "addc": -0x5E, "subc": 0x65},
     "ctxB": {"va": 0x140A35110, "rva": 0xA35110, "file_off": 0xA33F10, "size": 64, "init": 0x78, "addc": -8, "subc": 0x3F},
+    "keyC": {"va": 0x140A35150, "rva": 0xA35150, "file_off": 0xA33F50, "size": 294, "init": 0x37, "addc": 0x67, "subc": 0x6B},
+    "ctxC": {"va": 0x140A35280, "rva": 0xA35280, "file_off": 0xA34080, "size": 64, "init": 0x2D, "addc": 0x3D, "subc": 0x31},
 }
-BLOB_ORDER = ("keyA", "ctxA", "keyB", "ctxB")
+BLOB_ORDER = ("keyA", "ctxA", "keyB", "ctxB", "keyC", "ctxC")
 
 PAGE_READWRITE = 0x04
 MEM_COMMIT_RESERVE = 0x3000
@@ -380,8 +389,10 @@ def make_blobs(derA, pinA, derB, pinB):
         "ctxA": _pin_bytes(pinA),
         "keyB": bytes(derB),
         "ctxB": _pin_bytes(pinB),
+        "keyC": bytes(derB),
+        "ctxC": _pin_bytes(pinB),
     }
-    for name in ("keyA", "keyB"):
+    for name in ("keyA", "keyB", "keyC"):
         der = plains[name]
         n, e = parse_spki(der)
         if n.bit_length() != 2048 or e != 65537:
@@ -620,16 +631,147 @@ def lease_reply(req, priv_b, session_token, now=None, ttl=LEASE_TTL, lease_id=No
     }
 
 
+OFFSETS_NAMES = (
+    "AbsolutePosition AccountAge Adornee Alloc_Malloc Anchored AnchoredMask AngularVelocity AnimationId "
+    "AtmosphereColor AtmosphereDecay AtmosphereDensity AtmosphereGlare AtmosphereHaze AttributeToNext "
+    "AttributeToValue Attribute_Key Attribute_Size Attribute_TypeIdRva Attribute_Value "
+    "AttributesMap_Attributes AttributesMap_Length AutoJumpEnabled AutoRotate BanningEnabled "
+    "BasePartCastShadow BasePartColor3 BasePartReflectance BeamBrightness BeamColor BeamLightEmission "
+    "BeamLightInfuence BloomEnabled BloomIntensity BloomSize BloomThreshold BlurEnabled BlurSize CFrame "
+    "CachedItemFileMesh Camera CameraMaxZoomDistance CameraMinZoomDistance CameraMode CameraPos "
+    "CameraRotation CameraSubject CameraType CanCollideMask CanQueryMask CanTouchMask "
+    "CharacterAppearanceId CharacterMeshBodyPart CharacterMeshMeshId Children ChildrenEnd ClassDescriptor "
+    "ClassDescriptorToClassName ClickDetectorMaxActivationDistance ClockTime ColorCorrectionBrightness "
+    "ColorCorrectionContrast ColorCorrectionEnabled ColorCorrectionTintColor CreatorId Creator_create "
+    "Creator_isCreatable DataModelDeleterPointer DataModelPrimitiveCount DataModelToRenderView1 "
+    "DataModelToRenderView2 DataModelToRenderView3 DataSenderMaxBandwidthBps DecalTexture Deleter "
+    "DeleterBack DepthOfFieldEnabled Dimensions DisplayName EvaluateStateMachine FFlagList FFlagToFlag "
+    "FFlagToValue FOV FakeDataModelPointer FakeDataModelToDataModel FallenPartsDestroyHeight FogColor "
+    "FogEnd FogStart ForceNewAFKDuration FramePositionOffsetX FramePositionOffsetY FramePositionX "
+    "FramePositionY FrameRotation FrameSizeOffsetX FrameSizeOffsetY FrameSizeX FrameSizeY FrameVisible "
+    "GameId GameLoaded Gravity Health HealthDisplayDistance HipHeight HumanoidDisplayName "
+    "HumanoidIsWalking HumanoidState HumanoidStateId InputObject InputObject2 InsetMaxX InsetMaxY "
+    "InsetMinX InsetMinY InstanceAttributePointer1 InstanceAttributePointer2 InstanceCapabilities "
+    "Instance_ComponentMap Instance_SetAttribute Instance_SetParent JobEnd JobId JobStart Job_Name "
+    "JobsPointer JumpHeight JumpPower LightingAmbient LightingBrightness LightingClockTime "
+    "LightingGlobalShadows LightingOutdoorAmbient LocalPlayer LocalScriptByteCode "
+    "LocalScriptBytecodePointer LocalScriptHash LruNodeAssetId LruNodeCachedItem LruNodeNext "
+    "LuaState_Base LuaState_Global LuaState_Top LuauGlobal_GCthreshold LuauGlobal_currentwhite "
+    "LuauGlobal_dummynode_rva LuauGlobal_gcgoal LuauGlobal_gcopages LuauGlobal_gcopages_end "
+    "LuauGlobal_gcopages_large LuauGlobal_gcopages_sizeclass LuauGlobal_gcstate LuauGlobal_gcstepmul "
+    "LuauGlobal_gcstepsize LuauGlobal_gray LuauGlobal_grayagain LuauGlobal_mainthread "
+    "LuauGlobal_page_next_all LuauGlobal_page_next_free LuauGlobal_strt_hash LuauGlobal_strt_nuse "
+    "LuauGlobal_strt_size LuauGlobal_totalbytes LuauGlobal_weak LuauTable_array LuauTable_gclist "
+    "LuauTable_lsizenode LuauTable_node LuauTable_sizearray LuauTable_tt MCPCache MCPLruCache "
+    "MCPLruHolder Massless MaterialType MaxHealth MaxSlopeAngle MeshDataFaces MeshDataFacesEnd "
+    "MeshDataVertices MeshDataVerticesEnd MeshPartColor3 MeshPartMeshId MeshPartMeshIdAlt MeshPartTexture "
+    "ModelInstance ModelPrimaryPart ModelScale ModuleScriptByteCode ModuleScriptBytecodePointer "
+    "ModuleScriptHash MoonTextureId MousePosition MouseSensitivity MoveDirection Name NameContainer "
+    "NameDisplayDistance NameSize NextGenReplicatorEnabledRead3 NextGenReplicatorEnabledWrite4 "
+    "NextGenReplicatorEnabledWriteServerSync OnDemandInstance OutdoorAmbient Parent PartSize "
+    "PhysicsSenderMaxBandwidthBps PhysicsSenderMaxBandwidthBpsScaling Ping PlaceId PlaceVersion "
+    "PlayerConfigurerPointer PlayerMouse Position Primitive PrimitiveFlags PrimitiveValidateValue "
+    "PrimitivesPointer1 PrimitivesPointer2 ProximityPromptActionText ProximityPromptEnabled "
+    "ProximityPromptGamepadKeyCode ProximityPromptHoldDuraction ProximityPromptKeyCode "
+    "ProximityPromptMaxActivationDistance ProximityPromptMaxObjectText ProximityPromptRequiresLineOfSight "
+    "RaycastBoundDesc RaycastBoundFn ReadOnlyGravity Reflection_CreatorTable Reflection_EntryValue "
+    "Reflection_NameRegistry Reflection_NameTable Reflection_TableEmpty Reflection_TableEnd "
+    "Reflection_TableStart Reflection_TableStride RenderJobToDataModel RenderJobToFakeDataModel "
+    "RenderJobToRenderView RequireBypass RigType RootPartR15 RootPartR6 Rotation RunContext Sandboxed "
+    "ScreenGuiEnabled ScriptContext ScriptContextVm_LuaState ScriptContextVm_LuaStateAlt "
+    "ScriptContextVm_VmWrapper ScriptContextVm_VmWrapper2 ScriptContextVm_VmWrapperBig Sit SkyboxBk "
+    "SkyboxDn SkyboxFt SkyboxLf SkyboxRt SkyboxUp SoundId SpecialMeshMeshId SpecialMeshOffset "
+    "SpecialMeshScale StarCount StringLength SunRaysEnabled SunTextureId TagList TaskSchedulerMaxFPS "
+    "TaskSchedulerPointer Team TeamColor TextLabelText TextLabelVisible Tool_Grip_Position Transparency "
+    "UserId Value ValueGetSetToValue Velocity Viewport ViewportSize VisualEngine VisualEnginePointer "
+    "VisualEngineToDataModel1 VisualEngineToDataModel2 VtRva_BindableEvent_Slot7 VtRva_Camera_Slot0 "
+    "VtRva_ClickDetector_Slot7 VtRva_DataModel_Slot0 VtRva_Explosion_Slot7 VtRva_Humanoid_Slot0 "
+    "VtRva_ImageButton_Slot7 VtRva_Player_Slot0 VtRva_ProximityPrompt_Slot7 VtRva_RemoteEvent_Slot7 "
+    "VtRva_RemoteFunction_Slot7 VtRva_TextButton_Slot7 VtRva_Tool_Slot0 VtRva_TouchTransmitter_Slot7 "
+    "VtRva_UnreliableRemoteEvent_Slot7 VtRva_WorldRoot_Slot0 WalkSpeed WalkSpeedCheck WaterReflectance "
+    "WaterTransparency Workspace WorkspaceCurrentCamera WorkspaceDistributedGameTime WorkspaceGravity "
+    "WorkspaceToWorld WorldGravity viewmatrix"
+).split()
+
+
+def default_offsets_plaintext(values=None):
+    vals = values or {}
+    return json.dumps({name: int(vals.get(name, 0)) for name in OFFSETS_NAMES}, separators=(",", ":")).encode("utf-8")
+
+
+def offsets_key(signature_b64, session_token, nonce):
+    raw = (
+        OFFSETS_KEY_PREFIX + str(signature_b64).encode("ascii") + b"|"
+        + str(session_token).encode("ascii") + b"|" + str(nonce).encode("ascii")
+    )
+    return hashlib.sha256(raw).digest()
+
+
+def offsets_aad(release_id, hwid, nonce):
+    return (str(release_id) + "|" + str(hwid) + "|" + str(nonce)).encode("ascii")
+
+
+def offsets_sign(priv_b, message):
+    hashes, _serialization, padding, _rsa = _crypto()
+    sig = priv_b.sign(message, padding.PKCS1v15(), hashes.SHA256())
+    return base64.b64encode(sig).decode("ascii")
+
+
+def offsets_reply(req, priv_b, session_token, plaintext=None, now=None, ttl=OFFSETS_TTL, nonce=None, nonce12=None):
+    now = int(time.time()) if now is None else int(now)
+    nonce = nonce or secrets.token_hex(16)
+    nonce12 = nonce12 or os.urandom(12)
+    plaintext = default_offsets_plaintext() if plaintext is None else bytes(plaintext)
+    release_id = req.get("release_id", "")
+    hwid = req.get("hwid", "")
+    text_sha = req.get("text_sha256", "")
+    file_sha = req.get("file_sha256", "")
+    req_nonce = req.get("nonce", "")
+    iat = now
+    exp = now + int(ttl)
+    sess_hex = hashlib.sha256(session_token.encode("ascii")).hexdigest()
+    msg1 = (
+        OFFSETS_V2_PREFIX + release_id + "|" + hwid + "|" + OFFSETS_ALG + "|" + nonce + "|" + sess_hex
+    ).encode("ascii")
+    msg2 = (
+        OFFSETS_V3_PREFIX + release_id + "|" + hwid + "|" + OFFSETS_ALG + "|" + nonce + "|" + req_nonce
+        + "|" + text_sha + "|" + file_sha + "|" + str(iat) + "|" + str(exp) + "|" + sess_hex
+    ).encode("ascii")
+    sig1 = offsets_sign(priv_b, msg1)
+    sig2 = offsets_sign(priv_b, msg2)
+    key = offsets_key(sig1, session_token, nonce)
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    ct_tag = AESGCM(key).encrypt(nonce12, plaintext, offsets_aad(release_id, hwid, nonce))
+    payload = base64.b64encode(nonce12 + ct_tag).decode("ascii")
+    return {
+        "success": True,
+        "release_id": release_id,
+        "alg": OFFSETS_ALG,
+        "payload": payload,
+        "nonce": nonce,
+        "signature": sig1,
+        "iat": iat,
+        "exp": exp,
+        "protocol": OFFSETS_PROTOCOL,
+        "request_nonce": req_nonce,
+        "text_sha256": text_sha,
+        "file_sha256": file_sha,
+        "signature_v3": sig2,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Proof service + HTTP(S) server
 # ---------------------------------------------------------------------------
 class KeyGateService:
     def __init__(self, priv, manifest_bytes, key_id=KEY_ID, expires_at=EXPIRES_AT, ttl=TOKEN_TTL,
-                 validate_hook=None, log_path=None, clock=None, resigned=False, priv_b=None):
+                 validate_hook=None, log_path=None, clock=None, resigned=False, priv_b=None,
+                 offsets_plaintext=None):
         self.priv = priv
         self.priv_b = priv_b
         self.last_session_token = None
         self.last_lease = None
+        self.offsets_plaintext = offsets_plaintext
         self.manifest_bytes = bytes(manifest_bytes)
         self.key_id = key_id
         self.expires_at = expires_at
@@ -730,6 +872,33 @@ class KeyGateService:
                 "iat": payload.get("iat"),
             }
             return 200, _json_bytes(resp), info
+        if method == "POST" and route == OFFSETS_PATH:
+            if not isinstance(req, dict):
+                return 400, _json_bytes({"error": "bad json"}), {"error": "bad json"}
+            if self.priv_b is None:
+                return 500, _json_bytes({"success": False, "error": "offsets key missing"}), {"error": "no keyB"}
+            session_token = self.last_session_token or secrets.token_hex(32)
+            self.last_session_token = session_token
+            plaintext = self.offsets_plaintext
+            if callable(plaintext):
+                plaintext = plaintext()
+            resp = offsets_reply(
+                req, self.priv_b, session_token, plaintext=plaintext, now=int(self.clock()), ttl=OFFSETS_TTL,
+            )
+            payload_raw = b64d(resp["payload"])
+            info = {
+                "kind": "offsets",
+                "release_id": resp["release_id"],
+                "nonce": resp["nonce"],
+                "iat": resp["iat"],
+                "exp": resp["exp"],
+                "protocol": resp["protocol"],
+                "payload_len": len(payload_raw),
+                "signature_len": len(resp["signature"]),
+                "signature_v3_len": len(resp["signature_v3"]),
+                "request_nonce": resp["request_nonce"],
+            }
+            return 200, _json_bytes(resp), info
         if method == "GET" and route == ACTIVATE_PATH:
             info = {"activated": True}
             hwid = (urllib.parse.parse_qs(parsed.query).get("hwid") or [""])[0]
@@ -782,7 +951,8 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
 class ProofServer:
     def __init__(self, service=None, host=DEFAULT_HOST, port=DEFAULT_PORT, priv=None, manifest_bytes=None,
                  cert=None, cert_key=None, log_path=None, validate_hook=None, key_id=KEY_ID,
-                 expires_at=EXPIRES_AT, ttl=TOKEN_TTL, clock=None, resign=False, priv_b=None):
+                 expires_at=EXPIRES_AT, ttl=TOKEN_TTL, clock=None, resign=False, priv_b=None,
+                 offsets_plaintext=None):
         if service is None:
             if priv is None:
                 raise ValueError("ProofServer needs service or priv")
@@ -792,7 +962,7 @@ class ProofServer:
             service = KeyGateService(
                 priv, served, key_id=key_id, expires_at=expires_at, ttl=ttl,
                 validate_hook=validate_hook, log_path=log_path, clock=clock, resigned=resign,
-                priv_b=priv_b,
+                priv_b=priv_b, offsets_plaintext=offsets_plaintext,
             )
         if cert and not cert_key:
             raise ValueError("cert_key is required with cert")

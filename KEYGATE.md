@@ -1,22 +1,22 @@
-# Drift key gate (v0.1.4)
+# Drift key gate (v0.1.5)
 
 Simple notes for the key-gate bypass code in `drift_keygate.py`.
 
 ## What it does
 
-Drift External 1.3.68 checks the key with a signed server proof. The client does not check the key locally. It posts to `https://key.kfcclient.com/api/v1/keys/validate` and checks the reply with an embedded RSA public key (`keyA` + pin `ctxA`). Lease tokens use `keyB` + pin `ctxB`. It also checks the TLS cert SPKI against a 10-entry pin list at `.data 0xB30730`.
+Drift External 1.3.68 checks the key with a signed server proof. The client does not check the key locally. It posts to `https://key.kfcclient.com/api/v1/keys/validate` and checks the reply with an embedded RSA public key (`keyA` + pin `ctxA`). Lease tokens use `keyB` + pin `ctxB`. The offsets reply is signed with `keyB` too and checked against `keyC` + pin `ctxC` (a second copy of the same public key in `.rdata`). It also checks the TLS cert SPKI against a 10-entry pin list at `.data 0xB30730`.
 
 The key gate is bypassed live in memory:
 
 - No change to `Drift.exe` on disk.
 - No change to `.text` or VM bytecode.
-- Replace the 4 encoded key blobs in `.rdata` in memory on `/validate`, with `VirtualProtectEx` -> `WriteProcessMemory` -> restore protection.
+- Replace the 6 encoded key blobs in `.rdata` in memory on `/validate`, with `VirtualProtectEx` -> `WriteProcessMemory` -> restore protection.
 - Patch the TLS cert SPKI pin into the `Drift.exe` pin list slot 9 (`PIN_ARRAY_RVA 0xB30730`) about 0.55 s after `Drift.exe` starts, from the watcher.
 - Run a local proof server that signs the replies with our private `keyA`.
 
 See `DRIFT_KEY_PLAN.md` and `PROOF_VERIFY.md` in the work folder for the full RE notes.
 
-## The 4 blobs
+## The 6 blobs
 
 | blob | VA | RVA | file off | size | init | addc | subc |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -24,6 +24,8 @@ See `DRIFT_KEY_PLAN.md` and `PROOF_VERIFY.md` in the work folder for the full RE
 | ctxA | `0x140a34fa0` | `0xa34fa0` | `0xa33da0` | 64 | `0xd7` | `7` | `0x1b` |
 | keyB | `0x140a34fe0` | `0xa34fe0` | `0xa33de0` | 294 | `2` | `-0x5e` | `0x65` |
 | ctxB | `0x140a35110` | `0xa35110` | `0xa33f10` | 64 | `0x78` | `-8` | `0x3f` |
+| keyC | `0x140a35150` | `0xa35150` | `0xa33f50` | 294 | `0x37` | `0x67` | `0x6b` |
+| ctxC | `0x140a35280` | `0xa35280` | `0xa34080` | 64 | `0x2d` | `0x3d` | `0x31` |
 
 Encode and decode use one byte loop. `prev` is the last plaintext byte, starting at `init`:
 
@@ -32,7 +34,7 @@ encode: src[i] = ((out[i] ^ ((prev + 0x3b*i + addc) & 0xff)) + 7*i + subc) & 0xf
 decode: out[i] = ((src[i] - 7*i - subc) & 0xff) ^ ((prev + 0x3b*i + addc) & 0xff) ; prev = out[i]
 ```
 
-`keyA` and `keyB` are RSA-2048, e = 65537, 294-byte DER SubjectPublicKeyInfo. `ctxA` and `ctxB` are the lowercase hex sha256 of the DER (64 ASCII bytes).
+`keyA`, `keyB` and `keyC` are RSA-2048, e = 65537, 294-byte DER SubjectPublicKeyInfo. `ctxA`, `ctxB` and `ctxC` are the lowercase hex sha256 of the DER (64 ASCII bytes). `keyC` and `ctxC` hold our `keyB` public key and pin: Drift checks the offsets signatures against that copy.
 
 ## TLS cert pin list
 
@@ -49,6 +51,9 @@ Endpoints (same paths as the real server):
 | `GET /api/v1/auth/active-release` | manifest JSON (real manifest unchanged for Strategy 1, or same payload re-signed with our `keyA` for Strategy 2) |
 | `POST /api/v1/keys/validate` | signed activation proof reply (dynamic per request) |
 | `POST /api/v1/keys/redeem` | `{"success":true,"error":false}` |
+| `POST /api/v1/keys/lease/issue` | signed session lease token (`keyB`), `lease_id`, `renew_nonce` |
+| `POST /api/v1/keys/lease/renew` | same `lease_id` and `renew_nonce`, fresh token |
+| `POST /api/v1/keys/offsets` | signed offsets reply: two `keyB` signatures + AES-256-GCM payload |
 | `GET /api/v1/keys/activate?hwid=...` | `{"activated":true}` |
 | anything else | 404 `{"error":"not found"}` |
 
@@ -66,6 +71,33 @@ Endpoints (same paths as the real server):
 The token is `base64(payload) + "." + base64(sig)` with standard padded base64. The reply `asset_mac` is `HMAC-SHA256(key=session_token ASCII, msg=asset_mac_const)` hex (the live test showed the key is the raw 64-byte `session_token`, not `sha256(session_token)`). The client compares `exp` and `iat` with its own clock (300 s window), so the server must run on the same PC.
 
 `ProofServer` has a `stop_event`. `stop()` sets it, so the watcher cert-pin loop stops with the server. `keygate_start_server(resign=True)` passes `resign` to `ProofServer`, so Strategy 2 serves the manifest re-signed with our `keyA`.
+
+## Session lease (v0.1.5)
+
+After `/validate` Drift asks for a signed session lease (`POST /api/v1/keys/lease/issue`, and `/lease/renew` later). The VM (program 25) checks that `renew_nonce` is 64 lowercase hex chars, `session_sha256` matches the session token, `kind` is `session_lease` and `v` is 1.
+
+`lease_reply(req, priv_b, session_token, now, ttl=3600, lease_id=None, renew_nonce=None)` signs the lease payload with `keyB` and returns:
+
+- `success`: true, `error`: false
+- `lease`, `lease_token`, `token`: the same token (`base64(payload).base64(sig)`, same format as the activation token)
+- `lease_id`: 32 hex, `renew_nonce`: 64 hex
+- `iat`, `exp`: `now`, `now + 3600`
+
+Token payload: `kind` (`session_lease`), `v` (1), `lease_id`, `hwid`, `session_sha256` (sha256 of the session token hex), `release_id`, `release_channel`, `text_sha256`, `file_sha256`, `iat`, `exp`, `request_nonce`. `/lease/renew` keeps the last `lease_id` and `renew_nonce` and only refreshes `iat`/`exp`. The server uses the session token saved by the last `/validate`.
+
+## Offsets reply (v0.1.5)
+
+After the lease Drift posts to `POST /api/v1/keys/offsets` with the same request JSON. The reply is signed with `keyB` and checked against `keyC`/`ctxC`:
+
+- `sig1` = RSA PKCS#1 v1.5 / SHA-256 with `keyB` over `drift-offsets-response-v2|<release_id>|<hwid>|AES-256-GCM|<nonce>|<sha256(session_token)>`
+- `sig2` (`signature_v3`) over `drift-offsets-response-v3|<release_id>|<hwid>|AES-256-GCM|<nonce>|<request_nonce>|<text_sha256>|<file_sha256>|<iat>|<exp>|<sha256(session_token)>`
+- key = `SHA256("drift-offsets-v2|" + sig1 + "|" + session_token + "|" + nonce)`
+- AAD = `release_id + "|" + hwid + "|" + nonce`
+- `payload` = base64(12-byte random nonce + AES-256-GCM ciphertext + tag)
+
+Reply fields: `success`, `release_id`, `alg` (`AES-256-GCM`), `payload`, `nonce` (32 hex), `signature` (`sig1`), `iat`, `exp` (`now + 600`), `protocol` (3), `request_nonce`, `text_sha256`, `file_sha256`, `signature_v3` (`sig2`).
+
+The plaintext is a JSON object with the 317 offset names in `OFFSETS_NAMES` (values are JSON integers). `default_offsets_plaintext()` fills every name with 0; `KeyGateService(offsets_plaintext=...)` accepts bytes or a callable for custom values. Drift checks the JSON and then runs two more VM checks (34 and 35) before it accepts the offsets. With all values 0 the checks pass and Drift starts (probe test, 2026-12-31); the real Roblox offsets are not filled in yet.
 
 ## Loader API (`drift_autopatch.py`)
 
@@ -102,7 +134,8 @@ Hidden-desktop test on the real `Drift.exe` 1.3.68 (no Roblox): PASS.
   - `asset_mac` HMAC key is the raw 64-byte `session_token` ASCII, not `sha256(session_token)`. The VM skips the hash branch because the token is exactly 64 bytes.
   - The fake server cert SPKI pin must be patched into the `.data` cert-pin list slot 9 (`0xb30730 + 9*8`) in memory, after `before_auth` and before the manifest fetch. Without it the client logs `[EXIT] active-release metadata unavailable`.
 - Deployed end-to-end check (v0.1.2): the deployed watcher and deployed `Drift.exe` passed in a hidden desktop. Manifest 200, `/validate` 200, `/activate` true, no failure lines, verdict ok. `autopatch.log` shows `keygate pinlist pid=... ok=True` and `keygate auto-patch pid=... ok=True (all 4 blobs patched)`.
-- Not tested live: `/redeem` (the plain `key.txt` path posts `/validate` directly), the periodic `/validate` heartbeat (10 s quiet window, no extra request), and `keyB` lease checks.
+- Not tested live: `/redeem` (the plain `key.txt` path posts `/validate` directly) and the periodic `/validate` heartbeat (10 s quiet window, no extra request).
+- Live probe (2026-12-31): lease `/lease/issue` and `/offsets` passed; Drift reached `starting watchdog` with no error lines.
 
 ## Placeholder key.txt (v0.1.4)
 
@@ -121,7 +154,7 @@ It writes only when the file is missing, empty, or its text is shorter than 20 c
 | `keyA.pem`, `keyB.pem` | private keys (PKCS8 PEM) |
 | `keyA.der`, `keyB.der` | public keys (SPKI DER, 294 bytes) |
 | `keyA_pin.txt`, `keyB_pin.txt` | sha256 pin of each DER |
-| `patch_blobs.json` | encoded + plain hex for the 4 blobs |
+| `patch_blobs.json` | encoded + plain hex for the 6 blobs |
 | `active-release.json` | cached real manifest |
 | `server.crt`, `server.key` | TLS cert for `key.kfcclient.com` |
 | `proof_requests.log` | one JSON line per request |
@@ -133,7 +166,9 @@ It writes only when the file is missing, empty, or its text is shorter than 20 c
 - `test_keygate_proof_server`: blob specs + encode round-trip, key file save/load, token sign/verify, dynamic `/validate` fields, manifest Strategy 1/2, service dispatch, plain HTTP + TLS server on loopback, `stop_event`.
 - `test_keygate_blob_patch`: fake process memory patch, read-back decode check, failure paths, fake kernel32 check for `VirtualProtectEx` -> `WriteProcessMemory` -> restore -> `FlushInstructionCache`, tasklist PID parse, `_pids_toolhelp` argtypes and failure paths.
 - `test_keygate_pinlist_and_autostart`: cert SPKI pin, `patch_pinlist` slot/hex checks and read-back, `VirtualAllocEx` args, pin loop timing and stop event, `keygate_autostart` spawn args (`--base` before `--keygate-serve`) and child env, `keygate_watch` port check, `keygate_status`, `resign` manifest path.
-- `test_keygate_loader_integration`: `keygate_prepare`, `keygate_patch`, `keygate_start_server` auto-patch hook, docs and packaging references.
+- `test_keygate_lease`: lease token payload and signature (`keyB`, not `keyA`), `renew_nonce` format, `/lease/issue` + `/lease/renew` routes, renew keeps id and nonce, error paths.
+- `test_keygate_offsets`: `sig1`/`sig2` RSA check with `keyB`, AES-256-GCM key and AAD, 317-name JSON plaintext, custom values, wrong key/AAD failures, `/offsets` route and `ProofServer` wiring.
+- `test_keygate_loader_integration`: `keygate_prepare`, `keygate_patch`, `keygate_start_server` auto-patch hook, `/offsets` through the started server, docs and packaging references.
 - `test_ensure_key_placeholder`: placeholder `key.txt` when missing or too short, valid longer key kept, `DDP1` key kept, watcher and installer paths.
 
 ## Limits
@@ -141,5 +176,6 @@ It writes only when the file is missing, empty, or its text is shorter than 20 c
 - The watcher adds the hosts line and starts the proof server; Uninstall removes the hosts line and stops the server.
 - `/redeem` was not exercised live; the server answers `{"success":true,"error":false}` and the next `/validate` is dynamic.
 - The periodic `/validate` heartbeat was not seen live; the server is dynamic per request, so it should answer it.
-- `keyB`/`ctxB` are patched too, but lease token checks (programs 25/26) are not decoded; `/validate` and `/redeem` do not use lease.
+- The lease and offsets replies were verified live with a probe on 2026-12-31 (Drift passed programs 25, 30-35 and reached `starting watchdog`). The offsets values are all 0 for now; real Roblox offsets still need to be added to `default_offsets_plaintext`.
+- `/redeem` is still not exercised live.
 - The hosts line needs admin rights to write `C:\Windows\System32\drivers\etc\hosts`.

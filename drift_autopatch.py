@@ -20,7 +20,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CRACK_VERSION = "0.1.4"
+CRACK_VERSION = "0.1.5"
 APP_NAME = "Drift Crack"
 POLL_SECONDS = 5
 RELEASE_EVERY = 600
