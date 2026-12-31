@@ -767,6 +767,7 @@ def register_task(exe_path=None):
     how = "none"
     if registered:
         how = "task"
+        run_key_set(cmd["run_value"])
     elif run_key_set(cmd["run_value"]):
         how = "run_key"
     _AGENT_CACHE["task"] = 0.0

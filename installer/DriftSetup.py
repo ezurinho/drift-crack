@@ -310,6 +310,8 @@ def setup_autopatch(base, install_dir, log=print, system=True, start=True):
         if not registered:
             log("Auto-update: task fallback register failed")
     how = "task" if registered else "none"
+    if registered:
+        run_key_set(run_value)
     if not registered:
         log("Auto-update: task register failed, using the Run key")
         if run_key_set(run_value):

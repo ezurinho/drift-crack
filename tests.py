@@ -2437,11 +2437,23 @@ def test_custom_dir_base_everywhere():
         def fake_schtasks(args):
             return FakeProc(0)
 
-        with Patched(setup, _schtasks=fake_schtasks, run_key_set=lambda v: False):
+        rk = []
+        with Patched(setup, _schtasks=fake_schtasks, run_key_set=lambda v: rk.append(v) or True):
             res = setup.setup_autopatch(custom, install, log=lambda m: None, system=True, start=False)
         assert res["ok"] is True and res["how"] == "task", res
         xml = open(os.path.join(work, "drift-autopatch-task.xml"), encoding="utf-16").read()
         assert "--base" in xml and custom.replace("&", "&amp;") in xml and "--exe" in xml, xml
+        assert any('--base "%s"' % custom in v and "--exe" in v for v in rk), rk
+        rk.clear()
+        ap.set_base_dir(custom)
+        try:
+            with Patched(ap, _schtasks=fake_schtasks, run_key_set=lambda v: rk.append(v) or True,
+                         start_watcher_process=lambda *a, **k: True):
+                res_rt = ap.register_task(exe)
+        finally:
+            ap.set_base_dir(sb.base)
+        assert res_rt["ok"] is True and res_rt["how"] == "task", res_rt
+        assert any('--base "%s"' % custom in v for v in rk), rk
         os.remove(frozen)
         with Patched(setup, find_pythonw=lambda: sys.executable, _schtasks=fake_schtasks, run_key_set=lambda v: False):
             res2 = setup.setup_autopatch(custom, install, log=lambda m: None, system=True, start=False)
