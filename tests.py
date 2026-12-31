@@ -459,11 +459,6 @@ def test_verify_and_apply():
         assert dc.read_json(p) == {"a": 1}
         assert dc.read_json(sb.path("nope.json"), {"d": 2}) == {"d": 2}
 
-        try:
-            dc.launch_drift(sb.install)
-            raise AssertionError("launch_drift should not run in tests")
-        except Exception:
-            pass
         calls = []
 
         class FakeP:
@@ -477,6 +472,13 @@ def test_verify_and_apply():
             dc.launch_drift(sb.install)
         assert calls and calls[0][0] == [os.path.join(sb.install, "Drift.exe")], calls
         assert calls[0][1].get("cwd") == sb.install and "creationflags" not in calls[0][1], calls
+
+        try:
+            dc.launch_drift(sb.path("NoDrift"))
+        except FileNotFoundError:
+            pass
+        else:
+            raise AssertionError("launch_drift should fail when Drift.exe is missing")
 
 
 def test_installer_sandbox():
