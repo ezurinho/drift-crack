@@ -44,6 +44,11 @@ MANIFEST_PATH = "/api/v1/auth/active-release"
 VALIDATE_PATH = "/api/v1/keys/validate"
 REDEEM_PATH = "/api/v1/keys/redeem"
 ACTIVATE_PATH = "/api/v1/keys/activate"
+LEASE_PATH = "/api/v1/keys/lease/issue"
+LEASE_RENEW_PATH = "/api/v1/keys/lease/renew"
+LEASE_KIND = "session_lease"
+LEASE_V = 1
+LEASE_TTL = 3600
 
 REQUIRED_FIELDS = ("hwid", "nonce", "release_id", "release_channel", "text_sha256", "file_sha256")
 REQUEST_FIELDS = (
@@ -579,13 +584,52 @@ def activate_reply():
     return {"activated": True}
 
 
+def lease_payload(req, lease_id, session_token, now, ttl=LEASE_TTL, kind=LEASE_KIND):
+    return {
+        "kind": kind,
+        "v": LEASE_V,
+        "lease_id": lease_id,
+        "hwid": req.get("hwid", ""),
+        "session_sha256": hashlib.sha256(session_token.encode("ascii")).hexdigest(),
+        "release_id": req.get("release_id", ""),
+        "release_channel": req.get("release_channel", ""),
+        "text_sha256": req.get("text_sha256", ""),
+        "file_sha256": req.get("file_sha256", ""),
+        "iat": int(now),
+        "exp": int(now) + int(ttl),
+        "request_nonce": req.get("nonce", ""),
+    }
+
+
+def lease_reply(req, priv_b, session_token, now=None, ttl=LEASE_TTL, lease_id=None, renew_nonce=None, kind=LEASE_KIND):
+    now = int(time.time()) if now is None else int(now)
+    lease_id = lease_id or secrets.token_hex(16)
+    renew_nonce = renew_nonce or secrets.token_hex(32)
+    payload = lease_payload(req, lease_id, session_token, now, ttl=ttl, kind=kind)
+    token = sign_token(payload, priv_b)
+    return {
+        "success": True,
+        "error": False,
+        "lease": token,
+        "lease_token": token,
+        "token": token,
+        "lease_id": lease_id,
+        "renew_nonce": renew_nonce,
+        "iat": now,
+        "exp": now + int(ttl),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Proof service + HTTP(S) server
 # ---------------------------------------------------------------------------
 class KeyGateService:
     def __init__(self, priv, manifest_bytes, key_id=KEY_ID, expires_at=EXPIRES_AT, ttl=TOKEN_TTL,
-                 validate_hook=None, log_path=None, clock=None, resigned=False):
+                 validate_hook=None, log_path=None, clock=None, resigned=False, priv_b=None):
         self.priv = priv
+        self.priv_b = priv_b
+        self.last_session_token = None
+        self.last_lease = None
         self.manifest_bytes = bytes(manifest_bytes)
         self.key_id = key_id
         self.expires_at = expires_at
@@ -642,6 +686,7 @@ class KeyGateService:
                 req, self.priv, key_id=self.key_id, expires_at=self.expires_at,
                 ttl=self.ttl, now=int(self.clock()),
             )
+            self.last_session_token = resp["session_token"]
             payload = _token_payload(resp["activation_token"])
             info = {
                 "key_id": resp["key_id"],
@@ -660,6 +705,31 @@ class KeyGateService:
             return 200, _json_bytes(resp), info
         if method == "POST" and route == REDEEM_PATH:
             return 200, _json_bytes(redeem_reply()), {"success": True}
+        if method == "POST" and route in (LEASE_PATH, LEASE_RENEW_PATH):
+            if not isinstance(req, dict):
+                return 400, _json_bytes({"error": "bad json"}), {"error": "bad json"}
+            if self.priv_b is None:
+                return 500, _json_bytes({"success": False, "error": "lease key missing"}), {"error": "no keyB"}
+            session_token = self.last_session_token or secrets.token_hex(32)
+            prev = self.last_lease or {}
+            lease_id = prev.get("lease_id") if route == LEASE_RENEW_PATH else None
+            renew_nonce = prev.get("renew_nonce") if route == LEASE_RENEW_PATH else None
+            resp = lease_reply(
+                req, self.priv_b, session_token, now=int(self.clock()), ttl=self.ttl,
+                lease_id=lease_id, renew_nonce=renew_nonce,
+            )
+            self.last_lease = {"lease_id": resp["lease_id"], "renew_nonce": resp["renew_nonce"]}
+            payload = _token_payload(resp["lease"])
+            info = {
+                "lease_id": resp["lease_id"],
+                "token_len": len(resp["lease"]),
+                "renew_nonce": resp["renew_nonce"],
+                "kind": payload.get("kind"),
+                "session_sha256": payload.get("session_sha256"),
+                "exp": payload.get("exp"),
+                "iat": payload.get("iat"),
+            }
+            return 200, _json_bytes(resp), info
         if method == "GET" and route == ACTIVATE_PATH:
             info = {"activated": True}
             hwid = (urllib.parse.parse_qs(parsed.query).get("hwid") or [""])[0]
@@ -712,7 +782,7 @@ class QuietThreadingHTTPServer(ThreadingHTTPServer):
 class ProofServer:
     def __init__(self, service=None, host=DEFAULT_HOST, port=DEFAULT_PORT, priv=None, manifest_bytes=None,
                  cert=None, cert_key=None, log_path=None, validate_hook=None, key_id=KEY_ID,
-                 expires_at=EXPIRES_AT, ttl=TOKEN_TTL, clock=None, resign=False):
+                 expires_at=EXPIRES_AT, ttl=TOKEN_TTL, clock=None, resign=False, priv_b=None):
         if service is None:
             if priv is None:
                 raise ValueError("ProofServer needs service or priv")
@@ -722,6 +792,7 @@ class ProofServer:
             service = KeyGateService(
                 priv, served, key_id=key_id, expires_at=expires_at, ttl=ttl,
                 validate_hook=validate_hook, log_path=log_path, clock=clock, resigned=resign,
+                priv_b=priv_b,
             )
         if cert and not cert_key:
             raise ValueError("cert_key is required with cert")

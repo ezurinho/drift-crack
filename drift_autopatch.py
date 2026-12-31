@@ -2342,6 +2342,7 @@ def keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None
             cert_key=(cert_key or prep["cert_key"]) if use_tls else None,
             log_path=KEYGATE_LOG,
             validate_hook=hook if (auto_patch or validate_hook is not None) else None,
+            priv_b=prep["keys"].get("privB"),
         )
         srv.start()
         if auto_patch and use_tls:
