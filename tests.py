@@ -1049,7 +1049,7 @@ def test_panel_api():
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
                 assert code == 200, code
                 st = json.loads(body)
-                assert st["version"] == "0.1.3", st
+                assert st["version"] == "0.1.4", st
                 assert st["drift"]["installed"] is True and st["drift"]["version"] == "1.3.68", st["drift"]
                 assert st["release"]["version"] == "1.3.68" and st["release"]["source"] == "api", st["release"]
                 assert st["watcher"]["running"] is True and st["watcher"]["heartbeat_age"] < 30, st["watcher"]
@@ -1090,7 +1090,7 @@ def test_panel_api():
                                           headers={"X-Requested-With": "DriftCrack", "X-Drift-Token": token, "Origin": base_url})
                 assert code == 200, (code, body)
                 res = json.loads(body)
-                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.3", res
+                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.4", res
                 assert ap._settings().get("crack.diagnose_requested") == 1
                 assert ap.handle_requests(None, state) is False
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
@@ -1372,9 +1372,9 @@ def test_ui_and_repo_files():
         assert r.returncode == 0, r.stderr
 
     vj = dc.read_json(os.path.join(ROOT, "version.json"))
-    assert vj and vj.get("version") == "0.1.3", vj
-    assert ap.CRACK_VERSION == "0.1.3" and dc.CRACK_VERSION == "0.1.3", (ap.CRACK_VERSION, dc.CRACK_VERSION)
-    assert 'var VERSION = "0.1.3";' in js, "crack_ui.js version"
+    assert vj and vj.get("version") == "0.1.4", vj
+    assert ap.CRACK_VERSION == "0.1.4" and dc.CRACK_VERSION == "0.1.4", (ap.CRACK_VERSION, dc.CRACK_VERSION)
+    assert 'var VERSION = "0.1.4";' in js, "crack_ui.js version"
     files = vj.get("files", {})
     for name in ("DriftSetup.exe", "DriftAutoPatch.exe", "drift_core.py", "drift_autopatch.py", "crack_ui.js"):
         assert name in files and files[name].get("sha256") and files[name].get("url"), name
@@ -1382,12 +1382,12 @@ def test_ui_and_repo_files():
     assert hj and hj.get("drift", {}).get("exe_sha256") == dc.EXPECTED_EXE_SHA256, hj
     assert hj.get("drift", {}).get("zip_sha256") == dc.EXPECTED_ZIP_SHA256, hj
     assert os.path.isfile(os.path.join(ROOT, "README.md"))
-    assert os.path.isfile(os.path.join(ROOT, "notes_v0.1.3.md"))
+    assert os.path.isfile(os.path.join(ROOT, "notes_v0.1.4.md"))
     assert os.path.isfile(os.path.join(ROOT, ".gitignore"))
     src = open(os.path.join(INSTALLER_DIR, "DriftSetup.py"), encoding="utf-8").read()
     for flag in ("--silent", "--repair", "--dir", "--test"):
         assert flag in src, flag
-    assert "Setup 0.1.3" in src, "DriftSetup.py version"
+    assert "Setup 0.1.4" in src, "DriftSetup.py version"
 
 
 def test_misc_helpers():
@@ -2205,7 +2205,7 @@ def test_keygate_loader_integration():
         # docs + packaging references
         readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in readme and "Key gate" in readme
-        notes = open(os.path.join(ROOT, "notes_v0.1.3.md"), encoding="utf-8").read()
+        notes = open(os.path.join(ROOT, "notes_v0.1.4.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in notes
         assert os.path.isfile(os.path.join(ROOT, "KEYGATE.md"))
         build_src = open(os.path.join(ROOT, "build.py"), encoding="utf-8").read()
@@ -2618,6 +2618,87 @@ def test_uninstall_drift_running():
         assert any("/Delete" in a for a in sched), sched
 
 
+def test_ensure_key_placeholder():
+    with sandbox() as sb:
+        key_path = os.path.join(sb.base, "key.txt")
+        placeholder = dc.PLACEHOLDER_KEY.encode("utf-8")
+        assert len(placeholder) == 40 and placeholder.startswith(b"DRIFT-"), placeholder
+        # missing file -> written as plain text, no newline
+        res = dc.ensure_key_placeholder(sb.base)
+        assert res["ok"] is True and res["written"] is True and res["path"] == key_path, res
+        raw = open(key_path, "rb").read()
+        assert raw == placeholder and not raw.endswith(b"\n"), raw
+        # valid key stays
+        res = dc.ensure_key_placeholder(sb.base)
+        assert res["ok"] is True and res["written"] is False and res["kept"] is True, res
+        assert open(key_path, "rb").read() == placeholder
+        # short file -> replaced
+        with open(key_path, "wb") as f:
+            f.write(b"DRIFT-AAAA")
+        res = dc.ensure_key_placeholder(sb.base)
+        assert res["ok"] is True and res["written"] is True, res
+        assert open(key_path, "rb").read() == placeholder
+        # empty, whitespace and broken files -> replaced
+        for bad in (b"", b"   \n", b"DRIFT-AAAA-BBBB\n"):
+            with open(key_path, "wb") as f:
+                f.write(bad)
+            assert dc.ensure_key_placeholder(sb.base)["written"] is True, bad
+            assert open(key_path, "rb").read() == placeholder
+        # longer valid user key -> untouched
+        user_key = "DRIFT-1111-2222-3333-4444-5555-6666-7777"
+        with open(key_path, "wb") as f:
+            f.write(user_key.encode("utf-8"))
+        res = dc.ensure_key_placeholder(sb.base)
+        assert res["ok"] is True and res["written"] is False and res["kept"] is True, res
+        assert open(key_path, "rb").read() == user_key.encode("utf-8")
+        # DDP1 key saved by Drift -> untouched
+        blob = b"DDP1" + b"\x01" * 32
+        with open(key_path, "wb") as f:
+            f.write(blob)
+        res = dc.ensure_key_placeholder(sb.base)
+        assert res["ok"] is True and res["written"] is False and res["kept"] is True, res
+        assert open(key_path, "rb").read() == blob
+        # autopatch wrapper writes it
+        os.remove(key_path)
+        res = ap.ensure_key_placeholder(sb.base, logfn=lambda m: None)
+        assert res["ok"] is True and res["written"] is True and open(key_path, "rb").read() == placeholder, res
+        # keygate_autostart writes it
+        os.remove(key_path)
+        with Patched(ap, hosts_ensure_keygate=lambda: True, _keygate=lambda: None, _KEYGATE_SRV=None,
+                     _KEYGATE_PROC=None, log=lambda m: None):
+            r = ap.keygate_autostart()
+        assert r["ok"] is False and open(key_path, "rb").read() == placeholder, r
+        # watcher startup writes it (--once path)
+        os.remove(key_path)
+        called = []
+        old_argv = ap.sys.argv
+        try:
+            ap.sys.argv = ["DriftAutoPatch.exe", "--exe", os.path.join(sb.install, "Drift.exe"), "--once"]
+            with Patched(ap, process_once=lambda *a, **k: called.append("once") or {},
+                         self_update=lambda state, **k: state, agent_tick=lambda state, **k: state,
+                         _write_heartbeat=lambda *a, **k: None, log=lambda m: None):
+                ap.main()
+        finally:
+            ap.sys.argv = old_argv
+        assert called == ["once"] and open(key_path, "rb").read() == placeholder, called
+        # installer install and repair paths write it
+        exe = make_exe("kp1")
+        z = make_zip(sb.path("kp1.zip"), exe)
+        rel = fake_release(z, exe, version="1.3.68")
+        os.remove(key_path)
+        res = setup.install(base=sb.base, log=lambda m: None, system=False, zip_path=z, release=rel)
+        assert res["ok"] is True and open(key_path, "rb").read() == placeholder, res
+        with open(key_path, "wb") as f:
+            f.write(b"short")
+        res = setup.repair(base=sb.base, log=lambda m: None, system=False, zip_path=z, release=rel)
+        assert res["ok"] is True and open(key_path, "rb").read() == placeholder, res
+        # valid longer key survives install
+        with open(key_path, "wb") as f:
+            f.write(user_key.encode("utf-8"))
+        res = setup.repair(base=sb.base, log=lambda m: None, system=False, zip_path=z, release=rel)
+        assert res["ok"] is True and open(key_path, "rb").read() == user_key.encode("utf-8"), res
+
+
 TESTS = [
     test_latest_release_parse,
     test_download_zip,
@@ -2646,6 +2727,7 @@ TESTS = [
     test_self_delete,
     test_test_dir_guard,
     test_uninstall_drift_running,
+    test_ensure_key_placeholder,
 ]
 
 

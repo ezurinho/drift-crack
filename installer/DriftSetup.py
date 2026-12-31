@@ -414,6 +414,7 @@ def install(base=None, log=print, system=True, zip_path=None, release=None, shor
     log("Verification: %s" % (("OK - Drift %s installed (clean loader, no ads, no key)" % (v.get("version") or release.get("version") or "?")) if ok else "FAILED - sha mismatch"))
     if not ok:
         return {"ok": False, "error": v.get("reason") or "verify failed", "base": base, "dir": install_dir, "sha256": got}
+    dc.ensure_key_placeholder(base, log=log)
     info = {
         "crack_version": CRACK_VERSION,
         "version": v.get("version") or release.get("version") or "",
@@ -604,7 +605,7 @@ def run_gui():
     titles.pack(side="left", fill="x")
     tk.Label(titles, text="Drift", font=("Segoe UI", 20, "bold"), bg=BG, fg=FG).pack(anchor="w")
     tk.Label(titles, text="Welcome to Drift", font=("Segoe UI", 10), bg=BG, fg=MUTED).pack(anchor="w")
-    tk.Label(titles, text="Setup 0.1.3 \u00b7 clean loader, no ads, no key", font=("Segoe UI", 8), bg=BG, fg=FAINT).pack(anchor="w")
+    tk.Label(titles, text="Setup 0.1.4 \u00b7 clean loader, no ads, no key", font=("Segoe UI", 8), bg=BG, fg=FAINT).pack(anchor="w")
 
     card = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
     card.pack(fill="x", padx=22, pady=6)

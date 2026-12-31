@@ -1,4 +1,4 @@
-# Drift key gate (v0.1.2)
+# Drift key gate (v0.1.4)
 
 Simple notes for the key-gate bypass code in `drift_keygate.py`.
 
@@ -73,7 +73,7 @@ The token is `base64(payload) + "." + base64(sig)` with standard padded base64. 
 - `keygate_patch(pid=None, blobs=None, base=None, api=None)`: patches the 4 blobs in a running `Drift.exe` (auto-detects the PID with `tasklist` when `pid` is None). Returns a result dict with per-blob `write`, `changed` and `decode_match`.
 - `_keygate_pinlist_loop(cert_path, stop_event=None)`: while the server runs, finds `Drift.exe`, waits about 0.55 s after it starts, then patches the cert SPKI pin into slot 9. It logs `keygate pinlist pid=... ok=True old=...` on success. It stops when `stop_event` is set.
 - `keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None, auto_patch=True, use_tls=True, validate_hook=None)`: starts `ProofServer` (default `127.0.0.2:443`). With `auto_patch=True` it patches `Drift.exe` when the first `/validate` arrives, before sending the reply, and starts the cert-pin loop. Returns `(server, info)`.
-- `keygate_autostart()`: starts the proof server in its own process (`--base <dir> --keygate-serve`) with a clean child env, or falls back to an in-process server. It adds the hosts line on every start path. `keygate_watch()` checks the server process and the port, kills a process that is alive but not listening, and starts a new one.
+- `keygate_autostart()`: writes the placeholder `key.txt` when it is missing or too short, starts the proof server in its own process (`--base <dir> --keygate-serve`) with a clean child env, or falls back to an in-process server. It adds the hosts line on every start path. `keygate_watch()` checks the server process and the port, kills a process that is alive but not listening, and starts a new one.
 - `keygate_status()`: reports the server state (in-process server or the separate server process when the port is open).
 - `hosts_ensure_keygate()` / `hosts_remove_keygate()`: add or remove the `127.0.0.2 key.kfcclient.com # DRIFT-CRACK-KEYGATE` hosts line (needs admin). Both are skipped in sandbox mode (`SYSTEM_DISABLED`), write a temp file and replace it with `os.replace`, and keep non-UTF-8 bytes. `hosts_ensure_keygate()` only accepts our exact tagged line as present. Uninstall (v0.1.3) sets `crack.uninstall_requested`, kills the watcher and the `--keygate-serve` child for this base by pid/cmdline, stops the server, removes the line and removes the files.
 
@@ -104,6 +104,16 @@ Hidden-desktop test on the real `Drift.exe` 1.3.68 (no Roblox): PASS.
 - Deployed end-to-end check (v0.1.2): the deployed watcher and deployed `Drift.exe` passed in a hidden desktop. Manifest 200, `/validate` 200, `/activate` true, no failure lines, verdict ok. `autopatch.log` shows `keygate pinlist pid=... ok=True` and `keygate auto-patch pid=... ok=True (all 4 blobs patched)`.
 - Not tested live: `/redeem` (the plain `key.txt` path posts `/validate` directly), the periodic `/validate` heartbeat (10 s quiet window, no extra request), and `keyB` lease checks.
 
+## Placeholder key.txt (v0.1.4)
+
+Drift checks the key format on the PC before any network call. With no `%LOCALAPPDATA%\DriftExternal\key.txt` it shows "Activate Drift / Key too short - paste the whole key" and never calls `/validate`, so the key gate bypass is never used.
+
+`drift_core.ensure_key_placeholder(base)` writes `key.txt` as plain text with no newline:
+
+`DRIFT-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG`
+
+It writes only when the file is missing, empty, or its text is shorter than 20 chars or invalid. A longer valid key is never overwritten, and a `DDP1` key saved by Drift is kept. The helper runs at watcher startup, in `keygate_autostart()`, in the keygate server process (`--keygate-serve`), in panel repair and in `DriftSetup.exe` install/repair. `keytest\verify_deployed_keygate.py` restores the original `key.txt` when it existed, else writes the placeholder key, so the file is never left missing.
+
 ## Files in `Config\keygate\`
 
 | file | what it is |
@@ -124,6 +134,7 @@ Hidden-desktop test on the real `Drift.exe` 1.3.68 (no Roblox): PASS.
 - `test_keygate_blob_patch`: fake process memory patch, read-back decode check, failure paths, fake kernel32 check for `VirtualProtectEx` -> `WriteProcessMemory` -> restore -> `FlushInstructionCache`, tasklist PID parse, `_pids_toolhelp` argtypes and failure paths.
 - `test_keygate_pinlist_and_autostart`: cert SPKI pin, `patch_pinlist` slot/hex checks and read-back, `VirtualAllocEx` args, pin loop timing and stop event, `keygate_autostart` spawn args (`--base` before `--keygate-serve`) and child env, `keygate_watch` port check, `keygate_status`, `resign` manifest path.
 - `test_keygate_loader_integration`: `keygate_prepare`, `keygate_patch`, `keygate_start_server` auto-patch hook, docs and packaging references.
+- `test_ensure_key_placeholder`: placeholder `key.txt` when missing or too short, valid longer key kept, `DDP1` key kept, watcher and installer paths.
 
 ## Limits
 

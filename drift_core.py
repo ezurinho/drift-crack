@@ -14,7 +14,7 @@ import time
 import urllib.request
 import zipfile
 
-CRACK_VERSION = "0.1.3"
+CRACK_VERSION = "0.1.4"
 DRIFT_VERSION = "1.3.68"
 RELEASE_ID = "26a48fb39990cc51de45e4f1dcd994e0"
 
@@ -87,6 +87,66 @@ def write_json_atomic(path, data):
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp, path)
+
+
+PLACEHOLDER_KEY = "DRIFT-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG"
+KEY_MIN_LENGTH = 20
+
+
+def key_file_path(base=None):
+    return os.path.join(os.path.abspath(base or DEFAULT_BASE_DIR), "key.txt")
+
+
+def key_text_valid(data):
+    if not isinstance(data, (bytes, bytearray)):
+        return False
+    data = bytes(data)
+    if data[:4] == b"DDP1":
+        return len(data) > 4
+    try:
+        text = data.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        return False
+    if len(text) < KEY_MIN_LENGTH:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return False
+    return len(text.split()) == 1
+
+
+def ensure_key_placeholder(base=None, log=None):
+    """Write the placeholder key.txt when it is missing or too short. Never replaces a valid longer key."""
+    path = key_file_path(base)
+    try:
+        if os.path.isfile(path):
+            with open(path, "rb") as f:
+                data = f.read()
+            if key_text_valid(data):
+                return {"ok": True, "path": path, "written": False, "kept": True, "reason": "valid"}
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        raw = PLACEHOLDER_KEY.encode("utf-8")
+        tmp = path + ".new"
+        try:
+            with open(tmp, "wb") as f:
+                f.write(raw)
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            except Exception:
+                pass
+            with open(path, "wb") as f:
+                f.write(raw)
+        if log:
+            log("placeholder key.txt written: " + path)
+        return {"ok": True, "path": path, "written": True, "kept": False, "reason": "written", "size": len(raw)}
+    except Exception as e:
+        if log:
+            log("placeholder key.txt failed: %s" % e)
+        return {"ok": False, "path": path, "written": False, "kept": False, "error": str(e)[:200]}
 
 
 def _is_hex(value, length):

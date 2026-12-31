@@ -20,7 +20,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CRACK_VERSION = "0.1.3"
+CRACK_VERSION = "0.1.4"
 APP_NAME = "Drift Crack"
 POLL_SECONDS = 5
 RELEASE_EVERY = 600
@@ -1741,6 +1741,11 @@ def repair_all(exe_path=None, state=None):
     def do_install():
         if _proc_running("Drift.exe"):
             return False, "Drift is open. Close Drift and try again.", False
+        if dc is not None:
+            try:
+                dc.ensure_key_placeholder(BASE_DIR, log=log)
+            except Exception:
+                pass
         state["release_check"] = 0
         process_once(exe_path, state, force=True)
         rel = state.get("release") if isinstance(state.get("release"), dict) else {}
@@ -2450,11 +2455,26 @@ def _keygate_spawn_spec(frozen=None):
     return cmd, cwd, env
 
 
+def ensure_key_placeholder(base=None, logfn=None):
+    """Make sure key.txt exists with a valid key (placeholder when missing or too short)."""
+    dc = _core()
+    if dc is None:
+        return {"ok": False, "error": "drift_core.py is missing"}
+    try:
+        return dc.ensure_key_placeholder(base or BASE_DIR, log=logfn or log)
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
+
+
 def keygate_autostart():
     """Run the local proof server (127.0.0.2:443) in its own process; it patches Drift.exe on /validate."""
     global _KEYGATE_SRV, _KEYGATE_PROC
     if _uninstall_pending():
         return {"ok": False, "error": "uninstalling", "running": False, "host": None, "port": None}
+    try:
+        ensure_key_placeholder(BASE_DIR, logfn=log)
+    except Exception:
+        pass
     if _KEYGATE_SRV is not None and _KEYGATE_SRV.httpd is not None:
         hosts_ensure_keygate()
         return {"ok": True, "already": True, **keygate_status()}
@@ -2854,6 +2874,10 @@ def main():
             serve_only = True
         i += 1
     if serve_only:
+        try:
+            ensure_key_placeholder(BASE_DIR, logfn=log)
+        except Exception:
+            pass
         srv, info = keygate_start_server(auto_patch=True)
         if srv is None:
             log("keygate serve failed: %s" % json.dumps(info)[:300])
@@ -2875,6 +2899,10 @@ def main():
     if _uninstall_pending():
         log("uninstall requested; watcher stops")
         return
+    try:
+        ensure_key_placeholder(BASE_DIR, logfn=log)
+    except Exception:
+        pass
     if not once:
         mutex = single_instance()
         if mutex is None:
