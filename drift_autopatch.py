@@ -20,7 +20,7 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CRACK_VERSION = "0.1.1"
+CRACK_VERSION = "0.1.2"
 APP_NAME = "Drift Crack"
 POLL_SECONDS = 5
 RELEASE_EVERY = 600
@@ -1922,6 +1922,7 @@ def uninstall(keep_files=False, state=None):
     try:
         if _KEYGATE_PROC is not None and _KEYGATE_PROC.poll() is None:
             _KEYGATE_PROC.kill()
+            _KEYGATE_PROC.wait(timeout=2)
     except Exception:
         pass
     _KEYGATE_PROC = None
@@ -2059,7 +2060,7 @@ def keygate_patch(pid=None, blobs=None, base=None, api=None):
         return {"ok": False, "error": str(e)[:200]}
 
 
-def _keygate_pinlist_loop(cert_path):
+def _keygate_pinlist_loop(cert_path, stop_event=None):
     """Put our server cert SPKI pin into Drift.exe's cert-pin slot right after it starts."""
     kg = _keygate()
     if kg is None:
@@ -2070,7 +2071,7 @@ def _keygate_pinlist_loop(cert_path):
         log("keygate pinlist: cert pin error %s" % e)
         return
     done = {}
-    while True:
+    while stop_event is None or not stop_event.is_set():
         try:
             pids = kg.find_process_pids("Drift.exe")
             for pid in pids:
@@ -2092,7 +2093,10 @@ def _keygate_pinlist_loop(cert_path):
                     done.pop(pid, None)
         except Exception:
             pass
-        time.sleep(0.1)
+        if stop_event is not None:
+            stop_event.wait(0.1)
+        else:
+            time.sleep(0.1)
 
 
 def keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None, cert=None, cert_key=None,
@@ -2124,7 +2128,7 @@ def keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None
 
     try:
         srv = kg.ProofServer(
-            priv=prep["keys"]["privA"], manifest_bytes=prep["manifest_bytes"],
+            priv=prep["keys"]["privA"], manifest_bytes=prep["manifest_bytes"], resign=resign,
             host=host or kg.DEFAULT_HOST, port=kg.DEFAULT_PORT if port is None else int(port),
             cert=(cert or prep["cert"]) if use_tls else None,
             cert_key=(cert_key or prep["cert_key"]) if use_tls else None,
@@ -2133,7 +2137,7 @@ def keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None
         )
         srv.start()
         if auto_patch and use_tls:
-            threading.Thread(target=_keygate_pinlist_loop, args=(cert or prep["cert"],),
+            threading.Thread(target=_keygate_pinlist_loop, args=(cert or prep["cert"], srv.stop_event),
                              name="drift-keygate-pin", daemon=True).start()
     except Exception as e:
         return None, {"ok": False, "error": str(e)[:200]}
@@ -2187,8 +2191,12 @@ def hosts_remove_keygate():
 
 def keygate_status():
     srv = _KEYGATE_SRV
-    return {"running": bool(srv is not None and srv.httpd is not None),
-            "host": getattr(srv, "host", None), "port": getattr(srv, "port", None)}
+    if srv is not None and srv.httpd is not None:
+        return {"running": True, "host": getattr(srv, "host", None), "port": getattr(srv, "port", None)}
+    proc = _KEYGATE_PROC
+    if proc is not None and proc.poll() is None and _keygate_port_open():
+        return {"running": True, "host": "127.0.0.2", "port": 443, "pid": getattr(proc, "pid", None)}
+    return {"running": False, "host": None, "port": None}
 
 
 _KEYGATE_PROC = None
@@ -2204,37 +2212,51 @@ def _keygate_port_open(timeout=0.3):
         return False
 
 
+def _keygate_spawn_spec(frozen=None):
+    if frozen is None:
+        frozen = bool(getattr(sys, "frozen", False))
+    if frozen:
+        cmd = [sys.executable, "--base", BASE_DIR, "--keygate-serve"]
+        cwd = os.path.dirname(sys.executable)
+        env = _child_env()
+    else:
+        cmd = [sys.executable, os.path.abspath(__file__), "--base", BASE_DIR, "--keygate-serve"]
+        cwd = os.path.dirname(os.path.abspath(__file__))
+        env = None
+    return cmd, cwd, env
+
+
 def keygate_autostart():
     """Run the local proof server (127.0.0.2:443) in its own process; it patches Drift.exe on /validate."""
     global _KEYGATE_SRV, _KEYGATE_PROC
     if _KEYGATE_SRV is not None and _KEYGATE_SRV.httpd is not None:
+        hosts_ensure_keygate()
         return {"ok": True, "already": True, **keygate_status()}
-    if _keygate_port_open():
-        return {"ok": True, "already": True, "running": True, "host": "127.0.0.2", "port": 443}
-    hosts_ensure_keygate()
     if _keygate() is None:
         return {"ok": False, "error": "drift_keygate.py is missing"}
+    if _keygate_port_open():
+        hosts_ensure_keygate()
+        return {"ok": True, "already": True, "running": True, "host": "127.0.0.2", "port": 443}
     try:
-        if getattr(sys, "frozen", False):
-            cmd = [sys.executable, "--keygate-serve"]
-            cwd = os.path.dirname(sys.executable)
-        else:
-            cmd = [sys.executable, os.path.abspath(__file__), "--keygate-serve"]
-            cwd = os.path.dirname(os.path.abspath(__file__))
+        cmd, cwd, env = _keygate_spawn_spec()
         _KEYGATE_PROC = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                         stderr=subprocess.DEVNULL, creationflags=0x08000000, close_fds=True)
+                                         stderr=subprocess.DEVNULL, creationflags=0x08000000, close_fds=True, env=env)
         for _ in range(40):
             time.sleep(0.15)
             if _keygate_port_open():
+                hosts_ensure_keygate()
                 log("keygate server process pid=%s on 127.0.0.2:443" % _KEYGATE_PROC.pid)
                 return {"ok": True, "pid": _KEYGATE_PROC.pid, "running": True, "host": "127.0.0.2", "port": 443}
             if _KEYGATE_PROC.poll() is not None:
                 break
     except Exception as e:
         log("keygate spawn failed: %s" % e)
+    if _KEYGATE_PROC is not None and _KEYGATE_PROC.poll() is not None:
+        _KEYGATE_PROC = None
     srv, info = keygate_start_server(auto_patch=True)
     if srv is not None:
         _KEYGATE_SRV = srv
+        hosts_ensure_keygate()
     pub = _keygate_public_prep(info) if isinstance(info, dict) else {"error": "no info"}
     return {"ok": srv is not None, "info": pub, **keygate_status()}
 
@@ -2244,9 +2266,20 @@ def keygate_watch():
     global _KEYGATE_PROC
     if _KEYGATE_SRV is not None and _KEYGATE_SRV.httpd is not None:
         return
-    if _KEYGATE_PROC is not None and _KEYGATE_PROC.poll() is None:
-        return
-    _KEYGATE_PROC = None
+    proc = _KEYGATE_PROC
+    if proc is not None:
+        if proc.poll() is None and _keygate_port_open():
+            return
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        _KEYGATE_PROC = None
     if _keygate_port_open():
         return
     try:

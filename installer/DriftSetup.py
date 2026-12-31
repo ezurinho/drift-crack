@@ -574,7 +574,7 @@ def run_gui():
     titles.pack(side="left", fill="x")
     tk.Label(titles, text="Drift", font=("Segoe UI", 20, "bold"), bg=BG, fg=FG).pack(anchor="w")
     tk.Label(titles, text="Welcome to Drift", font=("Segoe UI", 10), bg=BG, fg=MUTED).pack(anchor="w")
-    tk.Label(titles, text="Setup 0.1.1 \u00b7 clean loader, no ads, no key", font=("Segoe UI", 8), bg=BG, fg=FAINT).pack(anchor="w")
+    tk.Label(titles, text="Setup 0.1.2 \u00b7 clean loader, no ads, no key", font=("Segoe UI", 8), bg=BG, fg=FAINT).pack(anchor="w")
 
     card = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
     card.pack(fill="x", padx=22, pady=6)

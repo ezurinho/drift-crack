@@ -62,6 +62,7 @@ KEY_SPECS = {
 BLOB_ORDER = ("keyA", "ctxA", "keyB", "ctxB")
 
 PAGE_READWRITE = 0x04
+MEM_COMMIT_RESERVE = 0x3000
 PROCESS_ACCESS = 0x0438
 
 
@@ -75,7 +76,7 @@ def _write_bytes(path, data):
     folder = os.path.dirname(os.path.abspath(path))
     if folder:
         os.makedirs(folder, exist_ok=True)
-    tmp = path + ".new"
+    tmp = "%s.%d.%d.new" % (path, os.getpid(), threading.get_ident())
     with open(tmp, "wb") as f:
         f.write(data)
     os.replace(tmp, path)
@@ -733,6 +734,7 @@ class ProofServer:
         self.cert_key = cert_key
         self.httpd = None
         self.thread = None
+        self.stop_event = threading.Event()
 
     def snapshot(self):
         return self.service.snapshot()
@@ -740,6 +742,7 @@ class ProofServer:
     def start(self):
         if self.httpd is not None:
             return self
+        self.stop_event.clear()
         proof = self.service
 
         class Handler(BaseHTTPRequestHandler):
@@ -802,6 +805,7 @@ class ProofServer:
         return self
 
     def stop(self):
+        self.stop_event.set()
         srv, self.httpd = self.httpd, None
         if srv is not None:
             try:
@@ -909,6 +913,8 @@ class Win32Memory:
             ]
             k32.FlushInstructionCache.restype = wt.BOOL
             k32.FlushInstructionCache.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t]
+            k32.VirtualAllocEx.restype = ctypes.c_void_p
+            k32.VirtualAllocEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
             k32.K32EnumProcessModules.restype = wt.BOOL
             k32.K32EnumProcessModules.argtypes = [
                 wt.HANDLE, ctypes.POINTER(wt.HMODULE), wt.DWORD, ctypes.POINTER(wt.DWORD),
@@ -952,6 +958,15 @@ class Win32Memory:
             return None
         base = int(info.lpBaseOfDll or 0)
         return base or None
+
+    def alloc(self, handle, size=0x100, protect=PAGE_READWRITE):
+        try:
+            addr = self.k32.VirtualAllocEx(
+                handle, None, int(size), MEM_COMMIT_RESERVE, int(protect)
+            )
+        except Exception:
+            return None
+        return int(addr) if addr else None
 
     def read(self, handle, addr, size):
         buf = ctypes.create_string_buffer(int(size))
@@ -1048,7 +1063,8 @@ def cert_spki_pin(cert_path):
     """sha256 hex of the certificate public key (SPKI DER) — the value pinned in the client's pin list."""
     from cryptography import x509
     from cryptography.hazmat.primitives import serialization
-    cert = x509.load_pem_x509_certificate(open(cert_path, "rb").read())
+    with open(cert_path, "rb") as f:
+        cert = x509.load_pem_x509_certificate(f.read())
     spki = cert.public_key().public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
     )
@@ -1057,8 +1073,17 @@ def cert_spki_pin(cert_path):
 
 def patch_pinlist(pid, pin_hex, slot=PIN_SLOT, api=None, base=None):
     """Replace one cert-pin slot in the .data pin list of a running Drift.exe (in memory only)."""
-    api = api or Win32Memory()
     pid = int(pid)
+    if not isinstance(slot, int) or slot < 0 or slot >= PIN_SLOTS:
+        return {"ok": False, "pid": pid, "slot": slot, "detail": "bad pin slot"}
+    if isinstance(pin_hex, bytes):
+        try:
+            pin_hex = pin_hex.decode("ascii")
+        except Exception:
+            pin_hex = ""
+    if not isinstance(pin_hex, str) or len(pin_hex) != 64 or any(c not in "0123456789abcdef" for c in pin_hex):
+        return {"ok": False, "pid": pid, "slot": slot, "detail": "pin must be 64 lowercase hex"}
+    api = api or Win32Memory()
     handle = api.open_process(pid)
     if not handle:
         return {"ok": False, "pid": pid, "detail": "OpenProcess err %d" % api.last_error()}
@@ -1078,20 +1103,33 @@ def patch_pinlist(pid, pin_hex, slot=PIN_SLOT, api=None, base=None):
             if ob:
                 z = ob.find(b"\0")
                 old = ob[: z if z >= 0 else len(ob)].decode("ascii", "replace")
-        k32 = api.k32
-        k32.VirtualAllocEx.restype = ctypes.c_void_p
-        k32.VirtualAllocEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
-        mem = k32.VirtualAllocEx(handle, None, 0x100, 0x3000, 0x04)
+        if not hasattr(api, "alloc"):
+            return {"ok": False, "pid": pid, "base": base, "detail": "api has no alloc"}
+        mem = api.alloc(handle, 0x100)
         if not mem:
             return {"ok": False, "pid": pid, "base": base, "detail": "VirtualAllocEx err %d" % api.last_error()}
+        mem = int(mem)
         ok1, msg1 = api.write(handle, mem, pin_hex.encode("ascii") + b"\0")
-        ok2, msg2 = api.write(handle, base + PIN_ARRAY_RVA + slot * 8, struct.pack("<Q", int(mem)))
-        after = api.read(handle, mem, len(pin_hex) + 1)
+        slot_addr = base + PIN_ARRAY_RVA + slot * 8
+        ok2, msg2 = api.write(handle, slot_addr, struct.pack("<Q", mem))
+        ptr_raw = api.read(handle, slot_addr, 8)
+        ptr = struct.unpack("<Q", ptr_raw)[0] if ptr_raw is not None and len(ptr_raw) == 8 else None
+        after = api.read(handle, ptr if ptr is not None else mem, len(pin_hex) + 1)
         after_s = (after or b"").split(b"\0")[0].decode("ascii", "replace")
-        good = bool(ok1 and ok2 and after_s == pin_hex)
+        good = bool(ok1 and ok2 and ptr == mem and after_s == pin_hex)
+        if good:
+            detail = "ok"
+        elif not ok1:
+            detail = msg1
+        elif not ok2:
+            detail = msg2
+        elif ptr != mem:
+            detail = "slot pointer mismatch"
+        else:
+            detail = "verify failed"
         return {
             "ok": good, "pid": pid, "base": base, "slot": slot, "old": old, "new": after_s,
-            "detail": "ok" if good else (msg1 if not ok1 else (msg2 if not ok2 else "verify failed")),
+            "ptr": ptr, "detail": detail,
         }
     finally:
         api.close(handle)
@@ -1114,19 +1152,26 @@ def _pids_toolhelp(name):
         k32 = ctypes.windll.kernel32
         k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
         k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k32.Process32FirstW.restype = wt.BOOL
+        k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+        k32.Process32NextW.restype = wt.BOOL
+        k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.c_void_p]
+        k32.CloseHandle.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if not snap or int(snap) == -1:
+        if not snap or int(snap) == ctypes.c_void_p(-1).value:
             return None
         out = []
         try:
             entry = PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
-            if k32.Process32FirstW(snap, ctypes.byref(entry)):
-                while True:
-                    if entry.szExeFile.lower() == name.lower():
-                        out.append(int(entry.th32ProcessID))
-                    if not k32.Process32NextW(snap, ctypes.byref(entry)):
-                        break
+            if not k32.Process32FirstW(snap, ctypes.byref(entry)):
+                return None
+            while True:
+                if entry.szExeFile.lower() == name.lower():
+                    out.append(int(entry.th32ProcessID))
+                if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                    break
         finally:
             k32.CloseHandle(snap)
         return out

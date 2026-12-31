@@ -10,9 +10,11 @@ import json
 import os
 import shutil
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -1042,7 +1044,7 @@ def test_panel_api():
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
                 assert code == 200, code
                 st = json.loads(body)
-                assert st["version"] == "0.1.1", st
+                assert st["version"] == "0.1.2", st
                 assert st["drift"]["installed"] is True and st["drift"]["version"] == "1.3.68", st["drift"]
                 assert st["release"]["version"] == "1.3.68" and st["release"]["source"] == "api", st["release"]
                 assert st["watcher"]["running"] is True and st["watcher"]["heartbeat_age"] < 30, st["watcher"]
@@ -1083,7 +1085,7 @@ def test_panel_api():
                                           headers={"X-Requested-With": "DriftCrack", "X-Drift-Token": token, "Origin": base_url})
                 assert code == 200, (code, body)
                 res = json.loads(body)
-                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.1", res
+                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.2", res
                 assert ap._settings().get("crack.diagnose_requested") == 1
                 assert ap.handle_requests(None, state) is False
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
@@ -1365,9 +1367,9 @@ def test_ui_and_repo_files():
         assert r.returncode == 0, r.stderr
 
     vj = dc.read_json(os.path.join(ROOT, "version.json"))
-    assert vj and vj.get("version") == "0.1.1", vj
-    assert ap.CRACK_VERSION == "0.1.1" and dc.CRACK_VERSION == "0.1.1", (ap.CRACK_VERSION, dc.CRACK_VERSION)
-    assert 'var VERSION = "0.1.1";' in js, "crack_ui.js version"
+    assert vj and vj.get("version") == "0.1.2", vj
+    assert ap.CRACK_VERSION == "0.1.2" and dc.CRACK_VERSION == "0.1.2", (ap.CRACK_VERSION, dc.CRACK_VERSION)
+    assert 'var VERSION = "0.1.2";' in js, "crack_ui.js version"
     files = vj.get("files", {})
     for name in ("DriftSetup.exe", "DriftAutoPatch.exe", "drift_core.py", "drift_autopatch.py", "crack_ui.js"):
         assert name in files and files[name].get("sha256") and files[name].get("url"), name
@@ -1375,18 +1377,18 @@ def test_ui_and_repo_files():
     assert hj and hj.get("drift", {}).get("exe_sha256") == dc.EXPECTED_EXE_SHA256, hj
     assert hj.get("drift", {}).get("zip_sha256") == dc.EXPECTED_ZIP_SHA256, hj
     assert os.path.isfile(os.path.join(ROOT, "README.md"))
-    assert os.path.isfile(os.path.join(ROOT, "notes_v0.1.1.md"))
+    assert os.path.isfile(os.path.join(ROOT, "notes_v0.1.2.md"))
     assert os.path.isfile(os.path.join(ROOT, ".gitignore"))
     src = open(os.path.join(INSTALLER_DIR, "DriftSetup.py"), encoding="utf-8").read()
     for flag in ("--silent", "--repair", "--dir", "--test"):
         assert flag in src, flag
-    assert "Setup 0.1.1" in src, "DriftSetup.py version"
+    assert "Setup 0.1.2" in src, "DriftSetup.py version"
 
 
 def test_misc_helpers():
     with sandbox() as sb:
         # version helpers
-        assert ap._ver_tuple("0.1.1") == (0, 1, 1) and ap._ver_tuple("bad") == (0,)
+        assert ap._ver_tuple("0.1.2") == (0, 1, 2) and ap._ver_tuple("bad") == (0,)
         assert ap.load_version() == ap.CRACK_VERSION
         ap.save_version("0.9.0")
         assert ap.load_version() == "0.9.0"
@@ -1440,6 +1442,7 @@ class FakeKernel32:
         self.module_base = module_base
         self.last = 0
         self.handle = 0x1234
+        self.alloc_base = 0x7FF0000
 
     def OpenProcess(self, access, inherit, pid):
         self.calls.append(("open", int(access), bool(inherit), int(pid)))
@@ -1451,6 +1454,10 @@ class FakeKernel32:
 
     def GetLastError(self):
         return self.last
+
+    def VirtualAllocEx(self, handle, addr, size, alloc_type, protect):
+        self.calls.append(("alloc", handle, int(size), int(alloc_type), int(protect)))
+        return self.alloc_base
 
     def VirtualProtectEx(self, handle, addr, size, newprot, oldp):
         a = int(addr.value) if hasattr(addr, "value") else int(addr)
@@ -1672,6 +1679,12 @@ def test_keygate_proof_server():
         raw = base64.b64decode(p_b64, validate=True)
         sig = base64.b64decode(s_b64, validate=True)
         assert len(sig) == 256 and json.loads(raw) == payload
+        assert all(c.isalnum() or c in "+/=" for c in p_b64 + s_b64)
+        tok_pad = kg.sign_token({"x": 1}, keys["privA"])
+        pp, sp = tok_pad.split(".")
+        assert pp.endswith("==") and sp.endswith("==")
+        assert kg.decode_token(pp.rstrip("=") + "." + sp) == (None, None)
+        assert kg.decode_token(pp + "." + sp.rstrip("=")) == (None, None)
         ok, raw2 = kg.verify_token(tok, keys["derA"], keys["pinA"])
         assert ok is True and raw2 == raw
         assert kg.verify_token(tok, keys["derB"], keys["pinB"])[0] is False
@@ -1758,6 +1771,8 @@ def test_keygate_proof_server():
                                 clock=lambda: 1800000000)
         status, data, info = svc.dispatch("GET", kg.MANIFEST_PATH, b"", {"User-Agent": "DriftClient/1.0"})
         assert status == 200 and data == raw_manifest and info["kind"] == "manifest"
+        status, data, info = svc.dispatch("GET", kg.MANIFEST_PATH + "?x=1", b"")
+        assert status == 200 and data == raw_manifest
         status, data, info = svc.dispatch("POST", kg.VALIDATE_PATH, json.dumps(req).encode(),
                                           {"User-Agent": "DriftClient/1.0", "Content-Type": "application/json"})
         assert status == 200
@@ -1890,6 +1905,11 @@ def test_keygate_blob_patch():
         mem.close(handle)
         assert any(c[0] == "close" for c in fk.calls)
 
+        fk_alloc = FakeKernel32()
+        mem_alloc = kg.Win32Memory(k32=fk_alloc)
+        assert mem_alloc.alloc(fk_alloc.handle, 0x100) == 0x7FF0000
+        assert ("alloc", fk_alloc.handle, 0x100, kg.MEM_COMMIT_RESERVE, kg.PAGE_READWRITE) in fk_alloc.calls
+
         fk_p = FakeKernel32(fail_protect=True)
         ok, msg = kg.Win32Memory(k32=fk_p).write(1, 0x1000, b"ab")
         assert ok is False and msg == "VirtualProtectEx err 5", msg
@@ -1913,6 +1933,193 @@ def test_keygate_blob_patch():
         assert kg.find_process_pids("Drift.exe", run=boom_run) == []
     finally:
         shutil.rmtree(keys["dir"], ignore_errors=True)
+
+
+def test_keygate_pinlist_and_autostart():
+    with sandbox() as sb:
+        cert, ckey = kg.ensure_self_signed_cert(sb.path("pin.crt"), sb.path("pin.key"), host=kg.KEY_HOST)
+        pin = kg.cert_spki_pin(cert)
+        from cryptography import x509
+        from cryptography.hazmat.primitives import serialization
+        with open(cert, "rb") as f:
+            cert_obj = x509.load_pem_x509_certificate(f.read())
+        spki = cert_obj.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        assert pin == hashlib.sha256(spki).hexdigest() and len(pin) == 64 and pin == pin.lower()
+        stop_ev = threading.Event()
+        stop_ev.set()
+        ap._keygate_pinlist_loop(cert, stop_ev)
+
+        class FakePinMemory:
+            def __init__(self, old_pin="08b3a6335fce5ef4" * 4):
+                self.base_addr = 0x140000000
+                self.mem = {}
+                self.old_addr = self.base_addr + 0xB187F0
+                self.array_addr = self.base_addr + kg.PIN_ARRAY_RVA
+                self.alloc_addr = 0x7FF0000
+                self.allocated = []
+                self.opened = []
+                self.closed = 0
+                self.writes = []
+                self._put(self.old_addr, old_pin.encode("ascii") + b"\0")
+                ptrs = [self.old_addr] * kg.PIN_SLOTS
+                self._put(self.array_addr, struct.pack("<%dQ" % kg.PIN_SLOTS, *ptrs))
+
+            def _put(self, addr, data):
+                for i, b in enumerate(bytes(data)):
+                    self.mem[int(addr) + i] = b
+
+            def _get(self, addr, size):
+                return bytes(self.mem.get(int(addr) + i, 0) for i in range(int(size)))
+
+            def open_process(self, pid, access=kg.PROCESS_ACCESS):
+                self.opened.append(int(pid))
+                return 0x55
+
+            def close(self, handle):
+                self.closed += 1
+
+            def last_error(self):
+                return 5
+
+            def base(self, handle):
+                return self.base_addr
+
+            def read(self, handle, addr, size):
+                return self._get(addr, size)
+
+            def write(self, handle, addr, data):
+                data = bytes(data)
+                self.writes.append((int(addr), data))
+                self._put(addr, data)
+                return True, "ok"
+
+            def alloc(self, handle, size=0x100, protect=kg.PAGE_READWRITE):
+                self.allocated.append((int(size), int(protect)))
+                return self.alloc_addr
+
+        mem = FakePinMemory()
+        res = kg.patch_pinlist(1234, pin, api=mem)
+        assert res["ok"] is True and res["detail"] == "ok" and res["slot"] == 9, res
+        assert res["old"].startswith("08b3a633") and res["new"] == pin and res["ptr"] == mem.alloc_addr
+        assert mem.opened == [1234] and mem.closed == 1
+        assert mem.allocated == [(0x100, kg.PAGE_READWRITE)]
+        ptr = struct.unpack("<Q", mem.read(0, mem.array_addr + 9 * 8, 8))[0]
+        assert ptr == mem.alloc_addr
+        assert mem.read(0, ptr, 65).split(b"\0")[0].decode("ascii") == pin
+        mem.alloc_addr = 0x7FF1000
+        res2 = kg.patch_pinlist(1234, pin.encode("ascii"), api=mem)
+        assert res2["ok"] is True and res2["old"] == pin and res2["ptr"] == 0x7FF1000, res2
+
+        before = len(mem.opened)
+        assert kg.patch_pinlist(1234, "ABC", api=mem)["ok"] is False
+        assert kg.patch_pinlist(1234, pin.upper(), api=mem)["ok"] is False
+        assert kg.patch_pinlist(1234, "0" * 64, slot=10, api=mem)["ok"] is False
+        assert kg.patch_pinlist(1234, "0" * 64, slot=-1, api=mem)["ok"] is False
+        assert len(mem.opened) == before
+
+        class BadSlotMemory(FakePinMemory):
+            def write(self, handle, addr, data):
+                if int(addr) == self.array_addr + 9 * 8:
+                    self.writes.append((int(addr), bytes(data)))
+                    return True, "ok"
+                return super().write(handle, addr, data)
+
+        bad = BadSlotMemory()
+        res = kg.patch_pinlist(1234, pin, api=bad)
+        assert res["ok"] is False and res["detail"] == "slot pointer mismatch", res
+
+        class ClosedMemory(FakePinMemory):
+            def open_process(self, pid, access=kg.PROCESS_ACCESS):
+                self.opened.append(int(pid))
+                return None
+
+        res = kg.patch_pinlist(1234, pin, api=ClosedMemory())
+        assert res["ok"] is False and "OpenProcess" in res["detail"], res
+
+        assert kg.find_process_pids("definitely_not_running_drift_xyz.exe") == []
+        with Patched(kg, _pids_toolhelp=lambda name: None), \
+             Patched(kg.subprocess, run=lambda *a, **k: _FakeRun('"Drift.exe","4732","Console","1","1 K"\r\n')):
+            assert kg.find_process_pids("Drift.exe") == [4732]
+
+        hosts_calls = []
+        with Patched(ap, hosts_ensure_keygate=lambda: hosts_calls.append(1) or True,
+                     _keygate=lambda: None, _KEYGATE_SRV=None, _KEYGATE_PROC=None):
+            res = ap.keygate_autostart()
+        assert res["ok"] is False and "missing" in res["error"] and hosts_calls == [], res
+
+        hosts_calls.clear()
+        with Patched(ap, hosts_ensure_keygate=lambda: hosts_calls.append(1) or True,
+                     _keygate=lambda: kg, _keygate_port_open=lambda timeout=0.3: True,
+                     _KEYGATE_SRV=None, _KEYGATE_PROC=None):
+            res = ap.keygate_autostart()
+        assert res["ok"] is True and res["already"] is True and hosts_calls == [1], res
+
+        class FakePopen:
+            def __init__(self, cmd, **kw):
+                self.cmd = cmd
+                self.kw = kw
+                self.pid = 4242
+                self.killed = False
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                return 0
+
+        spawned = []
+        hosts_calls.clear()
+        ports = iter([False, True])
+        with Patched(ap, hosts_ensure_keygate=lambda: hosts_calls.append(1) or True,
+                     _keygate=lambda: kg, _keygate_port_open=lambda timeout=0.3: next(ports),
+                     _KEYGATE_SRV=None, _KEYGATE_PROC=None, log=lambda m: None):
+            with Patched(ap.subprocess, Popen=lambda cmd, **kw: spawned.append(FakePopen(cmd, **kw)) or spawned[-1]), \
+                 Patched(ap.time, sleep=lambda s: None):
+                res = ap.keygate_autostart()
+        assert res["ok"] is True and res["pid"] == 4242 and hosts_calls == [1], res
+        assert len(spawned) == 1
+        cmd = spawned[0].cmd
+        assert "--keygate-serve" in cmd and "--base" in cmd and sb.base in cmd, cmd
+        assert spawned[0].kw.get("env") is None
+
+        cmd_f, cwd_f, env_f = ap._keygate_spawn_spec(frozen=True)
+        assert "--keygate-serve" in cmd_f and "--base" in cmd_f and sb.base in cmd_f, cmd_f
+        assert cwd_f == os.path.dirname(ap.sys.executable)
+        assert env_f is not None and env_f.get("PYINSTALLER_RESET_ENVIRONMENT") == "1"
+        assert not any(k.startswith("_PYI_") or k.startswith("_MEI") for k in env_f)
+
+        killed = []
+
+        class LiveProc:
+            pid = 55
+
+            def poll(self):
+                return None
+
+            def kill(self):
+                killed.append("kill")
+
+            def wait(self, timeout=None):
+                killed.append(("wait", timeout))
+                return 0
+
+        with Patched(ap, _KEYGATE_SRV=None, _KEYGATE_PROC=LiveProc(),
+                     _keygate_port_open=lambda timeout=0.3: True):
+            st = ap.keygate_status()
+        assert st["running"] is True and st["host"] == "127.0.0.2" and st["pid"] == 55, st
+
+        respawned = []
+        ports = iter([False, False])
+        with Patched(ap, _KEYGATE_SRV=None, _KEYGATE_PROC=LiveProc(),
+                     _keygate_port_open=lambda timeout=0.3: next(ports),
+                     keygate_autostart=lambda: respawned.append(1) or {"ok": True},
+                     log=lambda m: None):
+            ap.keygate_watch()
+        assert killed and killed[0] == "kill" and respawned == [1], (killed, respawned)
 
 
 def test_keygate_loader_integration():
@@ -1976,10 +2183,24 @@ def test_keygate_loader_integration():
             finally:
                 srv.stop()
 
+        srv_r, info_r = ap.keygate_start_server(manifest_bytes=raw, resign=True, host="127.0.0.1", port=0,
+                                                auto_patch=False, use_tls=False)
+        assert srv_r is not None and info_r["resign"] is True, info_r
+        try:
+            assert srv_r.service.resigned is True
+            ok_r, pl_r = kg.verify_manifest_signature(srv_r.service.manifest_bytes, keys["derA"])
+            assert ok_r is True and pl_r == kg.manifest_payload(json.loads(raw))
+            assert kg.verify_manifest_signature(srv_r.service.manifest_bytes, orig["der"])[0] is False
+            code, _h, body = http_req("http://127.0.0.1:%d%s" % (info_r["port"], kg.MANIFEST_PATH))
+            assert code == 200 and body == srv_r.service.manifest_bytes
+        finally:
+            srv_r.stop()
+        assert srv_r.stop_event.is_set()
+
         # docs + packaging references
         readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in readme and "Key gate" in readme
-        notes = open(os.path.join(ROOT, "notes_v0.1.1.md"), encoding="utf-8").read()
+        notes = open(os.path.join(ROOT, "notes_v0.1.2.md"), encoding="utf-8").read()
         assert "drift_keygate.py" in notes
         assert os.path.isfile(os.path.join(ROOT, "KEYGATE.md"))
         build_src = open(os.path.join(ROOT, "build.py"), encoding="utf-8").read()
@@ -2010,6 +2231,7 @@ TESTS = [
     test_misc_helpers,
     test_keygate_proof_server,
     test_keygate_blob_patch,
+    test_keygate_pinlist_and_autostart,
     test_keygate_loader_integration,
 ]
 

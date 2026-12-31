@@ -1,16 +1,17 @@
-# Drift key gate (v0.1.1)
+# Drift key gate (v0.1.2)
 
 Simple notes for the key-gate bypass code in `drift_keygate.py`.
 
 ## What it does
 
-Drift External 1.3.68 checks the key with a signed server proof. The client does not check the key locally. It posts to `https://key.kfcclient.com/api/v1/keys/validate` and checks the reply with an embedded RSA public key (`keyA` + pin `ctxA`). Lease tokens use `keyB` + pin `ctxB`.
+Drift External 1.3.68 checks the key with a signed server proof. The client does not check the key locally. It posts to `https://key.kfcclient.com/api/v1/keys/validate` and checks the reply with an embedded RSA public key (`keyA` + pin `ctxA`). Lease tokens use `keyB` + pin `ctxB`. It also checks the TLS cert SPKI against a 10-entry pin list at `.data 0xB30730`.
 
-The bypass is data-only:
+The key gate is bypassed live in memory:
 
 - No change to `Drift.exe` on disk.
 - No change to `.text` or VM bytecode.
-- Replace the 4 encoded key blobs in `.rdata` in memory, with `VirtualProtectEx` -> `WriteProcessMemory` -> restore protection.
+- Replace the 4 encoded key blobs in `.rdata` in memory on `/validate`, with `VirtualProtectEx` -> `WriteProcessMemory` -> restore protection.
+- Patch the TLS cert SPKI pin into the `Drift.exe` pin list slot 9 (`PIN_ARRAY_RVA 0xB30730`) about 0.55 s after `Drift.exe` starts, from the watcher.
 - Run a local proof server that signs the replies with our private `keyA`.
 
 See `DRIFT_KEY_PLAN.md` and `PROOF_VERIFY.md` in the work folder for the full RE notes.
@@ -32,6 +33,12 @@ decode: out[i] = ((src[i] - 7*i - subc) & 0xff) ^ ((prev + 0x3b*i + addc) & 0xff
 ```
 
 `keyA` and `keyB` are RSA-2048, e = 65537, 294-byte DER SubjectPublicKeyInfo. `ctxA` and `ctxB` are the lowercase hex sha256 of the DER (64 ASCII bytes).
+
+## TLS cert pin list
+
+The client checks the TLS cert SPKI against a 10-entry pin list at `.data` `0xB30730` (`PIN_ARRAY_RVA`). Each slot is an 8-byte pointer to a 64-char lowercase hex sha256 string. The watcher patches slot 9 (`PIN_SLOT`) with the sha256 of our `server.crt` SPKI. It waits about 0.55 s after `Drift.exe` starts, then calls `patch_pinlist(pid, pin)`.
+
+`patch_pinlist(pid, pin_hex, slot=9, api=None, base=None)` checks that the slot is an int in 0..9 and that `pin_hex` is 64 lowercase hex chars. It reads the old pointer and string, allocates 0x100 bytes in `Drift.exe` with `VirtualAllocEx`, writes the pin string, writes the slot pointer, reads the pointer and the pin string back, and reports `ok` only when both match. `Win32Memory.alloc()` wraps `VirtualAllocEx` with fixed argtypes.
 
 ## Proof server
 
@@ -58,12 +65,17 @@ Endpoints (same paths as the real server):
 
 The token is `base64(payload) + "." + base64(sig)` with standard padded base64. The reply `asset_mac` is `HMAC-SHA256(key=session_token ASCII, msg=asset_mac_const)` hex (the live test showed the key is the raw 64-byte `session_token`, not `sha256(session_token)`). The client compares `exp` and `iat` with its own clock (300 s window), so the server must run on the same PC.
 
+`ProofServer` has a `stop_event`. `stop()` sets it, so the watcher cert-pin loop stops with the server. `keygate_start_server(resign=True)` passes `resign` to `ProofServer`, so Strategy 2 serves the manifest re-signed with our `keyA`.
+
 ## Loader API (`drift_autopatch.py`)
 
 - `keygate_prepare(manifest_bytes=None, resign=False, fetch=None)`: creates `Config\keygate\` with `keyA.pem`, `keyB.pem`, `.der` and `_pin.txt` files, `patch_blobs.json`, `active-release.json`, `server.crt`, `server.key`. Uses the cached manifest or `fetch_manifest()` if no bytes are given.
 - `keygate_patch(pid=None, blobs=None, base=None, api=None)`: patches the 4 blobs in a running `Drift.exe` (auto-detects the PID with `tasklist` when `pid` is None). Returns a result dict with per-blob `write`, `changed` and `decode_match`.
-- `keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None, auto_patch=True, use_tls=True, validate_hook=None)`: starts `ProofServer` (default `127.0.0.2:443`). With `auto_patch=True` it patches `Drift.exe` when the first `/validate` arrives, before sending the reply. Returns `(server, info)`.
-- `hosts_ensure_keygate()` / `hosts_remove_keygate()`: add or remove the `127.0.0.2 key.kfcclient.com # DRIFT-CRACK-KEYGATE` hosts line (needs admin). `keygate_autostart()` adds the line and starts the server; the watcher calls it on start; uninstall removes the line and stops the server. `keygate_status()` reports the server state.
+- `_keygate_pinlist_loop(cert_path, stop_event=None)`: while the server runs, finds `Drift.exe`, waits about 0.55 s after it starts, then patches the cert SPKI pin into slot 9. It logs `keygate pinlist pid=... ok=True old=...` on success. It stops when `stop_event` is set.
+- `keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None, auto_patch=True, use_tls=True, validate_hook=None)`: starts `ProofServer` (default `127.0.0.2:443`). With `auto_patch=True` it patches `Drift.exe` when the first `/validate` arrives, before sending the reply, and starts the cert-pin loop. Returns `(server, info)`.
+- `keygate_autostart()`: starts the proof server in its own process (`--base <dir> --keygate-serve`) with a clean child env, or falls back to an in-process server. It adds the hosts line on every start path. `keygate_watch()` checks the server process and the port, kills a process that is alive but not listening, and starts a new one.
+- `keygate_status()`: reports the server state (in-process server or the separate server process when the port is open).
+- `hosts_ensure_keygate()` / `hosts_remove_keygate()`: add or remove the `127.0.0.2 key.kfcclient.com # DRIFT-CRACK-KEYGATE` hosts line (needs admin). Uninstall removes the line, stops the server and waits for the killed process.
 
 Direct module helpers:
 
@@ -71,8 +83,10 @@ Direct module helpers:
 - `make_blobs`, `save_blobs`, `load_blobs`
 - `sign_token`, `verify_token`, `validate_reply`, `redeem_reply`, `activate_reply`
 - `resign_manifest`, `prepare_manifest`, `verify_manifest_signature`
-- `KeyGateService`, `ProofServer`, `ensure_self_signed_cert`
-- `Win32Memory`, `patch_process`, `find_process_pids`
+- `KeyGateService`, `ProofServer`, `ensure_self_signed_cert`, `cert_spki_pin`
+- `Win32Memory`, `patch_process`, `patch_pinlist`, `find_process_pids`
+
+Key files are written with a per-process, per-thread temp name (`<file>.<pid>.<tid>.new`), so two writers never share the same temp file. `_pids_toolhelp` sets fixed argtypes, checks `INVALID_HANDLE_VALUE` the right way and returns None when the snapshot scan cannot start.
 
 ## Strategy 1 and Strategy 2
 
@@ -86,7 +100,8 @@ Hidden-desktop test on the real `Drift.exe` 1.3.68 (no Roblox): PASS.
 - Strategy 1: startup accepted with the real manifest unchanged; the 4 `.rdata` blobs were patched in memory when `/validate` arrived; the client verified the token signed by our `keyA`, called `/activate`, passed the after-login checks and saved `key.txt` (DDP1, plaintext = the test key). No failure lines. Cleanup removed `key.txt` and stopped the server.
 - Two findings:
   - `asset_mac` HMAC key is the raw 64-byte `session_token` ASCII, not `sha256(session_token)`. The VM skips the hash branch because the token is exactly 64 bytes.
-  - The fake server cert SPKI pin must be patched into the `.data` cert-pin list slot 9 (`0xb30730 + 9*8`) in memory, after `before_auth` and before the manifest fetch. Without it the client logs `[EXIT] active-release metadata unavailable`. The test harness did this patch; the loader does not do it yet.
+  - The fake server cert SPKI pin must be patched into the `.data` cert-pin list slot 9 (`0xb30730 + 9*8`) in memory, after `before_auth` and before the manifest fetch. Without it the client logs `[EXIT] active-release metadata unavailable`.
+- Deployed end-to-end check (v0.1.2): the deployed watcher and deployed `Drift.exe` passed in a hidden desktop. Manifest 200, `/validate` 200, `/activate` true, no failure lines, verdict ok. `autopatch.log` shows `keygate pinlist pid=... ok=True` and `keygate auto-patch pid=... ok=True (all 4 blobs patched)`.
 - Not tested live: `/redeem` (the plain `key.txt` path posts `/validate` directly), the periodic `/validate` heartbeat (10 s quiet window, no extra request), and `keyB` lease checks.
 
 ## Files in `Config\keygate\`
@@ -105,14 +120,14 @@ Hidden-desktop test on the real `Drift.exe` 1.3.68 (no Roblox): PASS.
 
 `python tests.py test_keygate` runs the offline tests (no `Drift.exe` launch):
 
-- `test_keygate_proof_server`: blob specs + encode round-trip, key file save/load, token sign/verify, dynamic `/validate` fields, manifest Strategy 1/2, service dispatch, plain HTTP + TLS server on loopback.
-- `test_keygate_blob_patch`: fake process memory patch, read-back decode check, failure paths, fake kernel32 check for `VirtualProtectEx` -> `WriteProcessMemory` -> restore -> `FlushInstructionCache`, tasklist PID parse.
+- `test_keygate_proof_server`: blob specs + encode round-trip, key file save/load, token sign/verify, dynamic `/validate` fields, manifest Strategy 1/2, service dispatch, plain HTTP + TLS server on loopback, `stop_event`.
+- `test_keygate_blob_patch`: fake process memory patch, read-back decode check, failure paths, fake kernel32 check for `VirtualProtectEx` -> `WriteProcessMemory` -> restore -> `FlushInstructionCache`, tasklist PID parse, `_pids_toolhelp` argtypes and failure paths.
+- `test_keygate_pinlist_and_autostart`: cert SPKI pin, `patch_pinlist` slot/hex checks and read-back, `VirtualAllocEx` args, pin loop timing and stop event, `keygate_autostart` spawn args (`--base` before `--keygate-serve`) and child env, `keygate_watch` port check, `keygate_status`, `resign` manifest path.
 - `test_keygate_loader_integration`: `keygate_prepare`, `keygate_patch`, `keygate_start_server` auto-patch hook, docs and packaging references.
 
 ## Limits
 
 - The watcher adds the hosts line and starts the proof server; Uninstall removes the hosts line and stops the server.
-- The client also checks the TLS cert SPKI against the 10-entry pin list at `.data 0xb30730`. The fake cert pin (`sha256(server.crt SPKI)`) must be patched into slot 9 in memory after `before_auth`; the loader does not patch it yet. Without it, Drift logs `[EXIT] active-release metadata unavailable` before `/validate`.
 - `/redeem` was not exercised live; the server answers `{"success":true,"error":false}` and the next `/validate` is dynamic.
 - The periodic `/validate` heartbeat was not seen live; the server is dynamic per request, so it should answer it.
 - `keyB`/`ctxB` are patched too, but lease token checks (programs 25/26) are not decoded; `/validate` and `/redeem` do not use lease.
