@@ -20,11 +20,11 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-CRACK_VERSION = "0.1.6"
+CRACK_VERSION = "0.1.7"
 APP_NAME = "Drift Crack"
-POLL_SECONDS = 5
+POLL_SECONDS = 10
 RELEASE_EVERY = 600
-AGENT_EVERY = 5
+AGENT_EVERY = 30
 AGENT_TASK = "DriftAutoPatch"
 AGENT_CHECKS = 20
 MEI_MIN_AGE = 3600
@@ -406,6 +406,12 @@ def self_update(state, check_only=False, force=False):
 def _proc_running(name):
     if SYSTEM_DISABLED:
         return False
+    kg = _keygate()
+    if kg is not None and hasattr(kg, "find_process_pids"):
+        try:
+            return bool(kg.find_process_pids(name))
+        except Exception:
+            pass
     try:
         r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq " + name, "/NH"], capture_output=True, text=True, creationflags=NO_WINDOW, timeout=30)
         return name.lower() in (r.stdout or "").lower()
@@ -1011,17 +1017,24 @@ _AGENT_CACHE = {"procs": 0.0, "proc_names": set(), "task": 0.0, "task_info": Non
 
 def _agent_procs():
     now = time.time()
-    if now - _AGENT_CACHE["procs"] < 8 and _AGENT_CACHE["proc_names"]:
+    if now - _AGENT_CACHE["procs"] < 30 and _AGENT_CACHE["proc_names"]:
         return _AGENT_CACHE["proc_names"]
     names = set()
-    try:
-        r = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, creationflags=NO_WINDOW, timeout=30)
-        for line in (r.stdout or "").splitlines():
-            i = line.find('","')
-            if line.startswith('"') and i > 1:
-                names.add(line[1:i].lower())
-    except Exception:
-        names = set()
+    kg = _keygate()
+    if kg is not None and hasattr(kg, "list_process_names"):
+        try:
+            names = set(kg.list_process_names())
+        except Exception:
+            names = set()
+    if not names:
+        try:
+            r = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, creationflags=NO_WINDOW, timeout=30)
+            for line in (r.stdout or "").splitlines():
+                i = line.find('","')
+                if line.startswith('"') and i > 1:
+                    names.add(line[1:i].lower())
+        except Exception:
+            names = set()
     if names:
         _AGENT_CACHE["procs"] = now
         _AGENT_CACHE["proc_names"] = names
@@ -1071,7 +1084,7 @@ def _agent_task_info(force=False):
     if SYSTEM_DISABLED:
         return {"exists": True, "enabled": True, "action": "", "exe": ""}
     now = time.time()
-    if not force and _AGENT_CACHE["task"] and now - _AGENT_CACHE["task"] < 60:
+    if not force and _AGENT_CACHE["task"] and now - _AGENT_CACHE["task"] < 120:
         return _AGENT_CACHE["task_info"]
     info = None
     r = None
@@ -2302,9 +2315,9 @@ def _keygate_pinlist_loop(cert_path, stop_event=None):
         except Exception:
             pass
         if stop_event is not None:
-            stop_event.wait(0.1)
+            stop_event.wait(0.5)
         else:
-            time.sleep(0.1)
+            time.sleep(0.5)
 
 
 def keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None, cert=None, cert_key=None,

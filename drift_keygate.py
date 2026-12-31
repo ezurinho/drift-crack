@@ -1383,7 +1383,18 @@ def patch_pinlist(pid, pin_hex, slot=PIN_SLOT, api=None, base=None):
         api.close(handle)
 
 
-def _pids_toolhelp(name):
+_PROC_CACHE = {"ts": 0.0, "procs": None}
+PROC_SNAPSHOT_TTL = 1.0
+
+
+def _snapshot_procs(max_age=None):
+    """Cached Toolhelp snapshot {pid: (lower_name, ppid)}. Never spawns a process."""
+    if max_age is None:
+        max_age = PROC_SNAPSHOT_TTL
+    now = time.time()
+    cached = _PROC_CACHE.get("procs")
+    if cached is not None and now - float(_PROC_CACHE.get("ts") or 0) < max_age:
+        return cached
     if ctypes is None or wt is None:
         return None
     try:
@@ -1409,22 +1420,39 @@ def _pids_toolhelp(name):
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
         if not snap or int(snap) == ctypes.c_void_p(-1).value:
             return None
-        out = []
+        out = {}
         try:
             entry = PROCESSENTRY32W()
             entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
             if not k32.Process32FirstW(snap, ctypes.byref(entry)):
                 return None
             while True:
-                if entry.szExeFile.lower() == name.lower():
-                    out.append(int(entry.th32ProcessID))
+                out[int(entry.th32ProcessID)] = (entry.szExeFile.lower(), int(entry.th32ParentProcessID))
                 if not k32.Process32NextW(snap, ctypes.byref(entry)):
                     break
         finally:
             k32.CloseHandle(snap)
+        _PROC_CACHE["ts"] = now
+        _PROC_CACHE["procs"] = out
         return out
     except Exception:
         return None
+
+
+def list_process_names():
+    """Lower-case names of running processes from the cached Toolhelp snapshot."""
+    snap = _snapshot_procs()
+    if not snap:
+        return set()
+    return {name for name, _ppid in snap.values()}
+
+
+def _pids_toolhelp(name):
+    snap = _snapshot_procs()
+    if snap is None:
+        return None
+    low = name.lower()
+    return [pid for pid, (pname, _ppid) in snap.items() if pname == low]
 
 
 def find_process_pids(name="Drift.exe", run=None):

@@ -1051,7 +1051,7 @@ def test_panel_api():
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
                 assert code == 200, code
                 st = json.loads(body)
-                assert st["version"] == "0.1.6", st
+                assert st["version"] == "0.1.7", st
                 assert st["drift"]["installed"] is True and st["drift"]["version"] == "1.3.68", st["drift"]
                 assert st["release"]["version"] == "1.3.68" and st["release"]["source"] == "api", st["release"]
                 assert st["watcher"]["running"] is True and st["watcher"]["heartbeat_age"] < 30, st["watcher"]
@@ -1092,7 +1092,7 @@ def test_panel_api():
                                           headers={"X-Requested-With": "DriftCrack", "X-Drift-Token": token, "Origin": base_url})
                 assert code == 200, (code, body)
                 res = json.loads(body)
-                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.6", res
+                assert res["ok"] is True and res["action"] == "diagnose" and res["status"]["version"] == "0.1.7", res
                 assert ap._settings().get("crack.diagnose_requested") == 1
                 assert ap.handle_requests(None, state) is False
                 code, _h, body = http_req(base_url + "/status", headers={"X-Drift-Token": token})
@@ -1374,9 +1374,9 @@ def test_ui_and_repo_files():
         assert r.returncode == 0, r.stderr
 
     vj = dc.read_json(os.path.join(ROOT, "version.json"))
-    assert vj and vj.get("version") == "0.1.6", vj
-    assert ap.CRACK_VERSION == "0.1.6" and dc.CRACK_VERSION == "0.1.6", (ap.CRACK_VERSION, dc.CRACK_VERSION)
-    assert 'var VERSION = "0.1.6";' in js, "crack_ui.js version"
+    assert vj and vj.get("version") == "0.1.7", vj
+    assert ap.CRACK_VERSION == "0.1.7" and dc.CRACK_VERSION == "0.1.7", (ap.CRACK_VERSION, dc.CRACK_VERSION)
+    assert 'var VERSION = "0.1.7";' in js, "crack_ui.js version"
     files = vj.get("files", {})
     for name in ("DriftSetup.exe", "DriftAutoPatch.exe", "drift_core.py", "drift_autopatch.py", "crack_ui.js"):
         assert name in files and files[name].get("sha256") and files[name].get("url"), name
@@ -1389,7 +1389,7 @@ def test_ui_and_repo_files():
     src = open(os.path.join(INSTALLER_DIR, "DriftSetup.py"), encoding="utf-8").read()
     for flag in ("--silent", "--repair", "--dir", "--test"):
         assert flag in src, flag
-    assert "Setup 0.1.6" in src, "DriftSetup.py version"
+    assert "Setup 0.1.7" in src, "DriftSetup.py version"
 
 
 def test_misc_helpers():
@@ -2913,6 +2913,58 @@ def test_ensure_key_placeholder():
         assert res["ok"] is True and open(key_path, "rb").read() == user_key.encode("utf-8"), res
 
 
+def test_keygate_proc_cache():
+    kg._PROC_CACHE.update({"ts": 0.0, "procs": None})
+    try:
+        def boom(*a, **k):
+            raise AssertionError("tasklist must not run")
+
+        with Patched(kg.subprocess, run=boom):
+            names = kg.list_process_names()
+            assert isinstance(names, set) and names, names
+            pids = kg.find_process_pids("Drift.exe")
+            assert isinstance(pids, list), pids
+            first = kg._PROC_CACHE["procs"]
+            assert first and kg._PROC_CACHE["ts"] > 0
+            kg.find_process_pids("Drift.exe")
+            assert kg._PROC_CACHE["procs"] is first
+            kg._PROC_CACHE["ts"] = float(kg._PROC_CACHE["ts"]) - 5.0
+            kg.list_process_names()
+            assert kg._PROC_CACHE["procs"] is not first
+    finally:
+        kg._PROC_CACHE.update({"ts": 0.0, "procs": None})
+
+
+def test_core_verify_cache():
+    with sandbox() as sb:
+        exe = make_exe("v170")
+        exe_p = os.path.join(sb.install, "Drift.exe")
+        with open(exe_p, "wb") as f:
+            f.write(exe)
+        acc = {sha(exe): "1.3.68"}
+        dc._SHA_FILE_CACHE.clear()
+        calls = []
+        real = dc.sha256_file
+
+        def counting(path):
+            calls.append(path)
+            return real(path)
+
+        with Patched(dc, sha256_file=counting):
+            r1 = dc.verify_drift(sb.install, accepted=acc)
+            r2 = dc.verify_drift(sb.install, accepted=acc)
+        assert r1["ok"] and r2["ok"] and len(calls) == 1, (r1, r2, calls)
+        exe2 = make_exe("v170b")
+        with open(exe_p, "wb") as f:
+            f.write(exe2)
+        t = time.time() + 2
+        os.utime(exe_p, (t, t))
+        with Patched(dc, sha256_file=counting):
+            r3 = dc.verify_drift(sb.install, accepted={sha(exe2): "1.3.68"})
+        assert r3["ok"] and len(calls) == 2, (r3, calls)
+        dc._SHA_FILE_CACHE.clear()
+
+
 TESTS = [
     test_latest_release_parse,
     test_download_zip,
@@ -2932,6 +2984,8 @@ TESTS = [
     test_keygate_proof_server,
     test_keygate_lease,
     test_keygate_offsets,
+    test_keygate_proc_cache,
+    test_core_verify_cache,
     test_keygate_blob_patch,
     test_keygate_pinlist_and_autostart,
     test_keygate_loader_integration,

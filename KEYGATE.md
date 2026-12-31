@@ -1,4 +1,4 @@
-# Drift key gate (v0.1.6)
+# Drift key gate (v0.1.7)
 
 Simple notes for the key-gate bypass code in `drift_keygate.py`.
 
@@ -182,4 +182,5 @@ It writes only when the file is missing, empty, or its text is shorter than 20 c
 - The periodic `/validate` heartbeat was not seen live; the server is dynamic per request, so it should answer it.
 - The lease and offsets replies were verified live with a probe on 2026-12-31 (Drift passed programs 25, 30-35 and reached `starting watchdog`). `REAL_OFFSETS` (v0.1.6) has real values for Roblox `version-dad5a61e875c45b3`; 67 names are still 0.
 - `/redeem` is still not exercised live.
+- v0.1.7: `find_process_pids()` and `list_process_names()` share one cached Toolhelp snapshot (`_snapshot_procs`, 1 s TTL) and `drift_core.verify_drift()` uses `sha256_file_cached()` (size + mtime), so the key-gate server and the watcher no longer spawn `tasklist` or re-hash the 150 MB exe in a loop.
 - The hosts line needs admin rights to write `C:\Windows\System32\drivers\etc\hosts`.

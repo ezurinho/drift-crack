@@ -14,7 +14,7 @@ import time
 import urllib.request
 import zipfile
 
-CRACK_VERSION = "0.1.6"
+CRACK_VERSION = "0.1.7"
 DRIFT_VERSION = "1.3.68"
 RELEASE_ID = "26a48fb39990cc51de45e4f1dcd994e0"
 
@@ -69,6 +69,26 @@ def sha256_file(path):
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_SHA_FILE_CACHE = {}
+
+
+def sha256_file_cached(path):
+    """sha256 of a file, cached by (size, mtime). Avoids re-hashing the big exe every check."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return sha256_file(path)
+    key = (os.path.abspath(path), st.st_size, st.st_mtime_ns)
+    hit = _SHA_FILE_CACHE.get(key)
+    if hit is not None:
+        return hit
+    got = sha256_file(path)
+    if len(_SHA_FILE_CACHE) > 32:
+        _SHA_FILE_CACHE.clear()
+    _SHA_FILE_CACHE[key] = got
+    return got
 
 
 def read_json(path, default=None):
@@ -423,7 +443,7 @@ def verify_drift(install_dir, accepted=None):
     if not os.path.isfile(exe):
         return {"ok": False, "exists": False, "sha256": "", "version": "", "size": 0, "reason": "Drift.exe is missing"}
     try:
-        got = sha256_file(exe)
+        got = sha256_file_cached(exe)
         size = os.path.getsize(exe)
     except Exception as e:
         return {"ok": False, "exists": True, "sha256": "", "version": "", "size": 0, "reason": "cannot read Drift.exe: %s" % str(e)[:120]}

@@ -8,7 +8,8 @@ What it does:
 - **Install**: `DriftSetup.exe` downloads the official Drift ZIP (from the official release API, with the official GitLab ZIP as fallback), checks the sha256, extracts only the Drift files and puts them in `%LOCALAPPDATA%\DriftExternal\Drift`.
 - **No ads, no key prompt**: there is no ad window and no license key field. Drift 1.3.68 checks a signed server proof, so the loader ships a local proof helper (see **Key gate** below).
 - **Placeholder key.txt (v0.1.4)**: Drift checks the key format on the PC before any network call. If `%LOCALAPPDATA%\DriftExternal\key.txt` is missing or too short, it shows "Activate Drift / Key too short" and never calls `/validate`. The watcher, the keygate server and `DriftSetup.exe` install/repair now write a placeholder `key.txt` (`DRIFT-AAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGG`, plain text, no newline). A longer valid user key is never overwritten.
-- **Lease + offsets (v0.1.5/v0.1.6)**: after `/validate` Drift asks for a signed session lease (`POST /api/v1/keys/lease/issue`, then `/lease/renew`) and for the signed offsets list (`POST /api/v1/keys/offsets`). The local proof server answers both with our `keyB` key. The loader patches 6 blobs: `keyC` and `ctxC` hold our `keyB` public key and pin, the pair Drift uses to check the offsets signatures. The offsets list has the 317 names Drift expects; v0.1.6 fills them with real values for Roblox build `version-dad5a61e875c45b3` (250 names mapped from an insomniacDumper dump of that build).
+- **Lighter watcher (v0.1.7)**: process checks use one cached Toolhelp snapshot instead of spawning `tasklist` every few seconds, the Drift.exe sha256 is cached by size + mtime, the watcher loop sleeps 10 s (was 5 s) and the agent check runs every 30 s (was 5 s). The cert-pin loop sleeps 0.5 s (was 0.1 s).
+- **Lease + offsets (v0.1.5/v0.1.6)** after `/validate` Drift asks for a signed session lease (`POST /api/v1/keys/lease/issue`, then `/lease/renew`) and for the signed offsets list (`POST /api/v1/keys/offsets`). The local proof server answers both with our `keyB` key. The loader patches 6 blobs: `keyC` and `ctxC` hold our `keyB` public key and pin, the pair Drift uses to check the offsets signatures. The offsets list has the 317 names Drift expects; v0.1.6 fills them with real values for Roblox build `version-dad5a61e875c45b3` (250 names mapped from an insomniacDumper dump of that build).
 - **Uninstall (v0.1.3)**: stops the watcher and keygate server of the install folder, removes the hosts line, task, Run key, shortcuts, uninstall entry and files, and cleans up the running `AutoPatch\DriftAutoPatch.exe` after exit. Custom `--dir PATH` installs pass `--base "<base>"` to the watcher and the uninstaller.
 - **Key gate (v0.1.2)**: Drift 1.3.68 checks the key with a signed server proof. The key gate is bypassed live in memory: `drift_keygate.py` replaces the 6 embedded RSA key blobs in `.rdata` on `/validate`, and the watcher patches the TLS cert SPKI pin into the `Drift.exe` pin list slot 9 (`PIN_ARRAY_RVA 0xB30730`) about 0.55 s after `Drift.exe` starts. No disk edit, no `.text` or VM change. A local proof server signs the replies with our own key. See **Key gate (v0.1.2)** below.
 - **Shortcuts**: `Drift` on the Desktop and in the Start Menu. Uninstall entry in Windows Settings (`Drift Crack`).
@@ -66,7 +67,7 @@ Command line:
 | `version.json` | Self-update manifest (version + sha256 + size + URL of every release file). |
 | `hashes.json` | Official Drift hashes (Drift.exe, Drift.zip, release JSON, driftext.json) and mirror hashes. |
 | `driftext.json` | Mirror copy of the official version check file. |
-| `notes_v0.1.6.md` | Release notes. |
+| `notes_v0.1.7.md` | Release notes. |
 
 ## Folders (after install)
 
@@ -109,7 +110,7 @@ Drift 1.3.68 does not check the key on your PC. It posts the key to `https://key
 
 The watcher writes the placeholder `key.txt` when needed, starts the proof server, adds the hosts line and runs the cert-pin loop when it runs; Uninstall stops the watcher and the proof server process, removes the hosts line and removes the files. Sandbox mode (`--sandbox`) never edits the real hosts file, and hosts writes use a temp file + replace. The helpers are tested offline in `tests.py` (`test_keygate_proof_server`, `test_keygate_lease`, `test_keygate_offsets`, `test_keygate_blob_patch`, `test_keygate_pinlist_and_autostart`, `test_keygate_loader_integration`). Deployed end-to-end verified on the PC in a hidden desktop (no Roblox): manifest 200, `/validate` 200, `/activate` true, no failure lines, verdict ok. `autopatch.log` shows `keygate pinlist pid=... ok=True` and `keygate auto-patch pid=... ok=True (all 6 blobs patched)`. See `KEYGATE.md` for the blob table, the server API and the test notes.
 
-Limits in v0.1.6:
+Limits in v0.1.7:
 - The offsets list has real values for Roblox build `version-dad5a61e875c45b3` (client 0.751.0.7511608): 250 of 317 names mapped, 67 still 0. When Roblox updates, the offsets need a refresh.
 - `/redeem` was not exercised live (the plain `key.txt` path goes straight to `/validate`). The periodic `/validate` heartbeat was not seen in the 10 s quiet window; replies are dynamic per request, so it should work.
 - The hosts line needs admin rights.
@@ -122,7 +123,7 @@ Needs Python 3.14 with PyInstaller and `cryptography` (for the key-gate RSA keys
 python build.py
 ```
 
-It builds `dist\DriftAutoPatch.exe` and `dist\DriftSetup.exe` and copies the sources, `version.json` and `notes_v0.1.6.md` to `dist\`.
+It builds `dist\DriftAutoPatch.exe` and `dist\DriftSetup.exe` and copies the sources, `version.json` and `notes_v0.1.7.md` to `dist\`.
 
 Run the tests:
 
