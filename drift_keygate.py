@@ -532,8 +532,7 @@ def missing_fields(req):
 
 
 def asset_mac_for(session_token):
-    key = hashlib.sha256(session_token.encode("ascii")).digest()
-    return hmac.new(key, ASSET_MAC.encode("ascii"), hashlib.sha256).hexdigest()
+    return hmac.new(session_token.encode("ascii"), ASSET_MAC.encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def activation_payload(req, session_token, now, key_id=KEY_ID, expires_at=EXPIRES_AT, ttl=TOKEN_TTL):

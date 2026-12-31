@@ -1912,13 +1912,19 @@ def uninstall(keep_files=False, state=None):
     _schtasks(["/Delete", "/TN", AGENT_TASK, "/F"])
     run_key_delete()
     hosts_remove_keygate()
-    global _KEYGATE_SRV
+    global _KEYGATE_SRV, _KEYGATE_PROC
     try:
         if _KEYGATE_SRV is not None:
             _KEYGATE_SRV.stop()
     except Exception:
         pass
     _KEYGATE_SRV = None
+    try:
+        if _KEYGATE_PROC is not None and _KEYGATE_PROC.poll() is None:
+            _KEYGATE_PROC.kill()
+    except Exception:
+        pass
+    _KEYGATE_PROC = None
     remove_shortcuts()
     uninstall_reg_delete()
     _update_settings(**{"crack.uninstall_requested": 0, "crack.repair_requested": 0, "crack.diagnose_requested": 0,
@@ -2146,17 +2152,69 @@ def keygate_status():
             "host": getattr(srv, "host", None), "port": getattr(srv, "port", None)}
 
 
+_KEYGATE_PROC = None
+
+
+def _keygate_port_open(timeout=0.3):
+    import socket
+    try:
+        s = socket.create_connection(("127.0.0.2", 443), timeout=timeout)
+        s.close()
+        return True
+    except Exception:
+        return False
+
+
 def keygate_autostart():
-    """Start the local proof server (127.0.0.2:443) once; it patches Drift.exe on /validate."""
-    global _KEYGATE_SRV
+    """Run the local proof server (127.0.0.2:443) in its own process; it patches Drift.exe on /validate."""
+    global _KEYGATE_SRV, _KEYGATE_PROC
     if _KEYGATE_SRV is not None and _KEYGATE_SRV.httpd is not None:
         return {"ok": True, "already": True, **keygate_status()}
+    if _keygate_port_open():
+        return {"ok": True, "already": True, "running": True, "host": "127.0.0.2", "port": 443}
     hosts_ensure_keygate()
+    if _keygate() is None:
+        return {"ok": False, "error": "drift_keygate.py is missing"}
+    try:
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable, "--keygate-serve"]
+            cwd = os.path.dirname(sys.executable)
+        else:
+            cmd = [sys.executable, os.path.abspath(__file__), "--keygate-serve"]
+            cwd = os.path.dirname(os.path.abspath(__file__))
+        _KEYGATE_PROC = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, creationflags=0x08000000, close_fds=True)
+        for _ in range(40):
+            time.sleep(0.15)
+            if _keygate_port_open():
+                log("keygate server process pid=%s on 127.0.0.2:443" % _KEYGATE_PROC.pid)
+                return {"ok": True, "pid": _KEYGATE_PROC.pid, "running": True, "host": "127.0.0.2", "port": 443}
+            if _KEYGATE_PROC.poll() is not None:
+                break
+    except Exception as e:
+        log("keygate spawn failed: %s" % e)
     srv, info = keygate_start_server(auto_patch=True)
     if srv is not None:
         _KEYGATE_SRV = srv
     pub = _keygate_public_prep(info) if isinstance(info, dict) else {"error": "no info"}
     return {"ok": srv is not None, "info": pub, **keygate_status()}
+
+
+def keygate_watch():
+    """Keep the keygate server process alive (called from the watcher loop)."""
+    global _KEYGATE_PROC
+    if _KEYGATE_SRV is not None and _KEYGATE_SRV.httpd is not None:
+        return
+    if _KEYGATE_PROC is not None and _KEYGATE_PROC.poll() is None:
+        return
+    _KEYGATE_PROC = None
+    if _keygate_port_open():
+        return
+    try:
+        res = keygate_autostart()
+        log("keygate respawn ok=%s" % res.get("ok"))
+    except Exception:
+        log("keygate respawn error: " + traceback.format_exc().replace("\n", " | "))
 
 
 # ---------------------------------------------------------------------------
@@ -2462,6 +2520,7 @@ def main():
     keep = False
     open_panel = False
     sandbox = False
+    serve_only = False
     base_given = False
     args = sys.argv[1:]
     i = 0
@@ -2491,7 +2550,17 @@ def main():
             open_panel = True
         elif a == "--sandbox":
             sandbox = True
+        elif a == "--keygate-serve":
+            serve_only = True
         i += 1
+    if serve_only:
+        srv, info = keygate_start_server(auto_patch=True)
+        if srv is None:
+            log("keygate serve failed: %s" % json.dumps(info)[:300])
+            return
+        log("keygate serve started on %s:%s" % (getattr(srv, "host", "?"), getattr(srv, "port", "?")))
+        while True:
+            time.sleep(3600)
     if sandbox:
         if not base_given:
             log("--sandbox needs --base PATH")
@@ -2535,6 +2604,7 @@ def main():
             if _settings().get("crack.auto_update") is not False:
                 state = self_update(state)
             state = agent_tick(state)
+            keygate_watch()
             _write_heartbeat(exe_path, state)
             if state.pop("restart", False):
                 save_state(state)

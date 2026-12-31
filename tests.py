@@ -1689,7 +1689,7 @@ def test_keygate_proof_server():
         assert resp["valid"] is True and resp["error"] is False
         assert resp["key_id"] == kg.KEY_ID and resp["expires_at"] == kg.EXPIRES_AT
         assert resp["session_token"] == session
-        want_mac = hmac.new(hashlib.sha256(session.encode()).digest(), kg.ASSET_MAC.encode(), hashlib.sha256).hexdigest()
+        want_mac = hmac.new(session.encode("ascii"), kg.ASSET_MAC.encode(), hashlib.sha256).hexdigest()
         assert resp["asset_mac"] == want_mac
         ok, raw = kg.verify_token(resp["activation_token"], keys["derA"], keys["pinA"])
         assert ok is True
