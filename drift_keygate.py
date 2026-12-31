@@ -17,6 +17,7 @@ import json
 import os
 import secrets
 import ssl
+import struct
 import subprocess
 import threading
 import time
@@ -1038,9 +1039,108 @@ def patch_process(pid, blobs, api=None, base=None):
         api.close(handle)
 
 
+PIN_ARRAY_RVA = 0xB30730
+PIN_SLOTS = 10
+PIN_SLOT = 9
+
+
+def cert_spki_pin(cert_path):
+    """sha256 hex of the certificate public key (SPKI DER) — the value pinned in the client's pin list."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import serialization
+    cert = x509.load_pem_x509_certificate(open(cert_path, "rb").read())
+    spki = cert.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+    return hashlib.sha256(spki).hexdigest()
+
+
+def patch_pinlist(pid, pin_hex, slot=PIN_SLOT, api=None, base=None):
+    """Replace one cert-pin slot in the .data pin list of a running Drift.exe (in memory only)."""
+    api = api or Win32Memory()
+    pid = int(pid)
+    handle = api.open_process(pid)
+    if not handle:
+        return {"ok": False, "pid": pid, "detail": "OpenProcess err %d" % api.last_error()}
+    try:
+        if base is None:
+            base = api.base(handle)
+        if not base:
+            return {"ok": False, "pid": pid, "detail": "module base not found (err %d)" % api.last_error()}
+        base = int(base)
+        raw = api.read(handle, base + PIN_ARRAY_RVA, 8 * PIN_SLOTS)
+        if raw is None or len(raw) < 8 * PIN_SLOTS:
+            return {"ok": False, "pid": pid, "base": base, "detail": "cannot read pin list"}
+        ptrs = struct.unpack("<%dQ" % PIN_SLOTS, raw)
+        old = None
+        if ptrs[slot]:
+            ob = api.read(handle, ptrs[slot], 80)
+            if ob:
+                z = ob.find(b"\0")
+                old = ob[: z if z >= 0 else len(ob)].decode("ascii", "replace")
+        k32 = api.k32
+        k32.VirtualAllocEx.restype = ctypes.c_void_p
+        k32.VirtualAllocEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
+        mem = k32.VirtualAllocEx(handle, None, 0x100, 0x3000, 0x04)
+        if not mem:
+            return {"ok": False, "pid": pid, "base": base, "detail": "VirtualAllocEx err %d" % api.last_error()}
+        ok1, msg1 = api.write(handle, mem, pin_hex.encode("ascii") + b"\0")
+        ok2, msg2 = api.write(handle, base + PIN_ARRAY_RVA + slot * 8, struct.pack("<Q", int(mem)))
+        after = api.read(handle, mem, len(pin_hex) + 1)
+        after_s = (after or b"").split(b"\0")[0].decode("ascii", "replace")
+        good = bool(ok1 and ok2 and after_s == pin_hex)
+        return {
+            "ok": good, "pid": pid, "base": base, "slot": slot, "old": old, "new": after_s,
+            "detail": "ok" if good else (msg1 if not ok1 else (msg2 if not ok2 else "verify failed")),
+        }
+    finally:
+        api.close(handle)
+
+
+def _pids_toolhelp(name):
+    if ctypes is None or wt is None:
+        return None
+    try:
+        TH32CS_SNAPPROCESS = 0x2
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wt.DWORD), ("cntUsage", wt.DWORD), ("th32ProcessID", wt.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wt.DWORD), ("cntThreads", wt.DWORD),
+                ("th32ParentProcessID", wt.DWORD), ("pcPriClassBase", ctypes.c_long), ("dwFlags", wt.DWORD),
+                ("szExeFile", wt.WCHAR * 260),
+            ]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or int(snap) == -1:
+            return None
+        out = []
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            if k32.Process32FirstW(snap, ctypes.byref(entry)):
+                while True:
+                    if entry.szExeFile.lower() == name.lower():
+                        out.append(int(entry.th32ProcessID))
+                    if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                        break
+        finally:
+            k32.CloseHandle(snap)
+        return out
+    except Exception:
+        return None
+
+
 def find_process_pids(name="Drift.exe", run=None):
-    """Return running PIDs for name using tasklist (no window)."""
+    """Return running PIDs for name (Toolhelp snapshot, tasklist fallback)."""
     if run is None:
+        fast = _pids_toolhelp(name)
+        if fast is not None:
+            return fast
+
         def run(cmd):
             return subprocess.run(
                 cmd, capture_output=True, text=True, creationflags=0x08000000, timeout=30

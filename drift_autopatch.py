@@ -2059,6 +2059,42 @@ def keygate_patch(pid=None, blobs=None, base=None, api=None):
         return {"ok": False, "error": str(e)[:200]}
 
 
+def _keygate_pinlist_loop(cert_path):
+    """Put our server cert SPKI pin into Drift.exe's cert-pin slot right after it starts."""
+    kg = _keygate()
+    if kg is None:
+        return
+    try:
+        pin = kg.cert_spki_pin(cert_path)
+    except Exception as e:
+        log("keygate pinlist: cert pin error %s" % e)
+        return
+    done = {}
+    while True:
+        try:
+            pids = kg.find_process_pids("Drift.exe")
+            for pid in pids:
+                st = done.get(pid)
+                if st is None:
+                    done[pid] = {"t": time.time(), "ok": False, "tries": 0}
+                    continue
+                if st["ok"] or st["tries"] >= 60 or time.time() - st["t"] < 0.55:
+                    continue
+                st["tries"] += 1
+                res = kg.patch_pinlist(pid, pin)
+                if res.get("ok"):
+                    st["ok"] = True
+                    log("keygate pinlist pid=%s ok=True old=%s" % (pid, str(res.get("old"))[:16]))
+                elif st["tries"] in (1, 15, 40):
+                    log("keygate pinlist pid=%s ok=False detail=%s" % (pid, res.get("detail")))
+            for pid in list(done):
+                if pid not in pids:
+                    done.pop(pid, None)
+        except Exception:
+            pass
+        time.sleep(0.1)
+
+
 def keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None, cert=None, cert_key=None,
                          auto_patch=True, use_tls=True, validate_hook=None):
     """Start the local proof server. With auto_patch, patch Drift.exe on /validate."""
@@ -2096,6 +2132,9 @@ def keygate_start_server(manifest_bytes=None, resign=False, host=None, port=None
             validate_hook=hook if (auto_patch or validate_hook is not None) else None,
         )
         srv.start()
+        if auto_patch and use_tls:
+            threading.Thread(target=_keygate_pinlist_loop, args=(cert or prep["cert"],),
+                             name="drift-keygate-pin", daemon=True).start()
     except Exception as e:
         return None, {"ok": False, "error": str(e)[:200]}
     log("keygate proof server on %s:%d (resign=%s, tls=%s)" % (srv.host, srv.port, bool(resign), bool(use_tls)))
